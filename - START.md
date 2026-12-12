@@ -17,3 +17,7 @@ Run commands in the repository root with Node.js and npm installed. The deployme
 - For automatic orbit framing and both cinematic camera paths, run `node --test tests/cinematic-flyover.test.mjs`.
 - For the full suite, TypeScript check and production build, run `npm test && npm run build`.
 - To inspect that build locally, run `npm run preview` and open the address it prints. Use Ctrl+C to stop it.
+
+## Optional launch film
+
+To render both formats of the [Web3 Cities v2 browser cut](<docs/011 - Web3 Cities browser cut - 2026-12-12.md>) and their covers, follow the [film setup and rebuild commands](<docs/010 - Web3 Cities v2 launch film - 2026-12-12.md#rebuild>). The website runs independently of the film tools.
