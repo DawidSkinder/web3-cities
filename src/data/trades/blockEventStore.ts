@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from 'react';
-import type { BlockEvent } from './types';
+import type { BlockEvent, FeedStatusEvent } from './types';
 
 type Listener = () => void;
 
 type BlockEventStoreSnapshot = {
   events: BlockEvent[];
+  feed: FeedStatusEvent | null;
   latest: BlockEvent | null;
 };
 
@@ -15,7 +16,7 @@ class BlockEventStore {
   private listeners = new Set<Listener>();
   private snapshot: BlockEventStoreSnapshot = {
     events: this.events,
-    latest: null
+    feed: null, latest: null
   };
 
   subscribe = (listener: Listener) => {
@@ -27,6 +28,11 @@ class BlockEventStore {
 
   getSnapshot = (): BlockEventStoreSnapshot => this.snapshot;
 
+  status(feed: FeedStatusEvent) {
+    this.snapshot = { ...this.snapshot, feed };
+    for (const listener of this.listeners) listener();
+  }
+
   publish(event: BlockEvent) {
     this.events = [...this.events, event];
     if (this.events.length > MAX_STORE_EVENTS) {
@@ -35,6 +41,7 @@ class BlockEventStore {
 
     this.snapshot = {
       events: this.events,
+      feed: this.snapshot.feed,
       latest: this.events[this.events.length - 1] ?? null
     };
 
@@ -47,7 +54,7 @@ class BlockEventStore {
     this.events = [];
     this.snapshot = {
       events: this.events,
-      latest: null
+      feed: null, latest: null
     };
     for (const listener of this.listeners) {
       listener();
@@ -56,6 +63,10 @@ class BlockEventStore {
 }
 
 const store = new BlockEventStore();
+
+export function publishFeedStatus(event: FeedStatusEvent) {
+  store.status(event);
+}
 
 export function publishBlockEvent(event: BlockEvent) {
   store.publish(event);

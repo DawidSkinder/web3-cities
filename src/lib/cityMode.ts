@@ -7,8 +7,7 @@ const CRYPTO_ASSET_QUERY_PARAM = 'asset';
 export const CRYPTO_CITY_MODES = ['btc', 'eth', 'sol', 'bnb', 'xrp', 'lunc'] as const;
 
 export function isCryptoCityMode(value: string | null | undefined): value is CryptoCityMode {
-  const raw = (value ?? '').trim().toLowerCase();
-  return raw === 'btc' || raw === 'eth' || raw === 'sol' || raw === 'bnb' || raw === 'xrp' || raw === 'lunc';
+  return CRYPTO_CITY_MODES.some(mode => mode === value);
 }
 
 export function normalizeCityMode(
@@ -19,8 +18,9 @@ export function normalizeCityMode(
   if (raw === 'top200' || isCryptoCityMode(raw)) {
     return raw;
   }
-  if (raw === 'crypto' && isCryptoCityMode(cryptoAssetValue)) {
-    return cryptoAssetValue;
+  if (raw === 'crypto') {
+    const asset = cryptoAssetValue?.trim().toLowerCase();
+    return isCryptoCityMode(asset) ? asset : null;
   }
   return null;
 }

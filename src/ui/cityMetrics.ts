@@ -1,34 +1,46 @@
 import type { CryptoCityPreset } from '../data/cryptoCity/presets';
 import type { TopCoinsSnapshot } from '../data/topCoins/types';
-import type { BlockEvent } from '../data/trades/types';
+import type { BlockEvent, FeedStatusEvent } from '../data/trades/types';
 
-export type MetricTone = 'default' | 'positive' | 'negative' | 'accent';
-
-export type UiMetric = {
-  label: string;
-  value: string;
-  tone?: MetricTone;
-};
+type MarketLeader = { symbol: string; value: string };
 
 export type UiMetricPanel = {
   title: string;
   microcopy: string;
-  metrics: UiMetric[];
-};
+  skyline: number[];
+  skylineIds: (number | string | undefined)[];
+} & ({
+  kind: 'crypto';
+  ticker: string;
+  accent: string;
+  total: string;
+  largest: string;
+  amount: string;
+  flow: string;
+  buckets: number[];
+  trend: 'Up' | 'Down' | 'Flat' | 'Gathering data' | 'New activity';
+  change: string;
+} | {
+  kind: 'market';
+  market: {
+    positive: number;
+    negative: number;
+    volume: MarketLeader;
+    gainer: MarketLeader & { change: number };
+    loser: MarketLeader & { change: number };
+  } | null;
+});
 
 type CryptoTowerLike = {
   usdNotional: number;
   baseVolume: number;
+  sequence?: number;
 };
 
 const compactNumber = new Intl.NumberFormat('en-US', {
   notation: 'compact',
   maximumFractionDigits: 2
 });
-
-function clampPercent(value: number) {
-  return Math.min(999, Math.max(0, value));
-}
 
 function formatUsdCompact(value: number) {
   const abs = Math.abs(value);
@@ -52,26 +64,17 @@ function formatCryptoBaseAmount(value: number, ticker: string) {
   return `${value.toFixed(decimals)} ${ticker}`;
 }
 
-function sumBuyNotional(events: BlockEvent[], rangeStartMs: number, rangeEndMs: number) {
-  let total = 0;
-  for (const event of events) {
-    const bucketTime = Number.isFinite(event.windowEnd) ? event.windowEnd : event.emittedAt;
-    if (bucketTime >= rangeStartMs && bucketTime < rangeEndMs) {
-      total += Math.max(0, event.metrics.buyNotionalQuote || 0);
-    }
-  }
-  return total;
-}
-
 export function deriveCryptoCityMetrics({
   towers,
   events,
   preset,
+  feed,
   nowMs = Date.now()
 }: {
   towers: CryptoTowerLike[];
   events: BlockEvent[];
   preset: CryptoCityPreset;
+  feed?: FeedStatusEvent | null;
   nowMs?: number;
 }): UiMetricPanel {
   const cityValue = towers.reduce((sum, tower) => sum + Math.max(0, tower.usdNotional || 0), 0);
@@ -83,55 +86,64 @@ export function deriveCryptoCityMetrics({
 
   // Use event window boundaries instead of tower birth timestamps so the 1m flow reflects
   // market-time activity, not the scene's paced tower reveal timing.
-  const currentWindowStart = nowMs - 60_000;
-  const previousWindowStart = nowMs - 120_000;
-  const currentFlow = sumBuyNotional(events, currentWindowStart, nowMs + 1);
-  const previousFlow = sumBuyNotional(events, previousWindowStart, currentWindowStart);
-  const delta = currentFlow - previousFlow;
-  const baseline = Math.max(previousFlow, 1);
-  const nearZeroDelta = Math.abs(delta) <= Math.max(25_000, baseline * 0.03);
-
-  let flowTrend = 'Flat';
-  let flowTrendTone: MetricTone = 'default';
-  if (!nearZeroDelta) {
-    const pct = clampPercent((Math.abs(delta) / baseline) * 100);
-    if (delta > 0) {
-      flowTrend = `Up ${pct.toFixed(0)}%`;
-      flowTrendTone = 'positive';
-    } else {
-      flowTrend = `Down ${pct.toFixed(0)}%`;
-      flowTrendTone = 'negative';
+  const latest = events[events.length - 1];
+  const end = latest && latest.windowEnd <= nowMs ? latest.windowEnd : nowMs;
+  const currentWindowStart = end - 60_000;
+  const previousWindowStart = end - 120_000;
+  const simulated = feed?.state === 'mock-running';
+  const connected = simulated || feed?.state === 'connected';
+  // Count complete, consecutive intervals from the current connection only.
+  // Empty intervals are valid evidence of quiet trading. Missing intervals are not.
+  let expectedStart = previousWindowStart;
+  const buckets = Array<number>(20).fill(0);
+  let currentFlow = 0, previousFlow = 0;
+  for (const event of events) {
+    const time = Number.isFinite(event.windowEnd) ? event.windowEnd : event.emittedAt;
+    const value = Math.max(0, event.metrics.buyNotionalQuote || 0);
+    if (time > end || time <= previousWindowStart) continue;
+    if (event.windowStart === expectedStart && event.source === feed?.source && time === expectedStart + 3000) {
+      expectedStart = time;
     }
+    if (time > currentWindowStart) {
+      currentFlow += value;
+      buckets[Math.ceil((time - currentWindowStart) / 3000) - 1] += value;
+    } else {
+      previousFlow += value;
+    }
+  }
+  const delta = currentFlow - previousFlow;
+  const comparable = connected && feed.timestamp <= previousWindowStart && expectedStart === end;
+  const newActivity = previousFlow === 0 && currentFlow > 0;
+  const flat = Math.abs(delta) <= Math.max(25_000, previousFlow * 0.03);
+  const percent = previousFlow > 0 ? Math.abs(delta) / previousFlow * 100 : 0;
+  const trend = !comparable ? 'Gathering data' : newActivity ? 'New activity'
+    : flat ? 'Flat' : delta > 0 ? 'Up' : 'Down';
+  const change = trend === 'Up' || trend === 'Down' ? (percent > 999 ? '>999%' : percent.toFixed(0) + '%') : '';
+  const waiting = !connected || !latest || latest.source !== feed.source || latest.windowEnd <= feed.timestamp;
+  const microcopy = simulated ? 'Simulated activity · ' + preset.assetName
+    : waiting ? (events.length ? 'Reconnecting · Last recorded activity' : 'Connecting to the trade feed…')
+    : 'Live ' + preset.assetName + ' trades · Buy flow over the last minute';
+
+  // The centre block is the record, surrounded by the eight most recent other buys.
+  const skyline = largestBuyTower ? [largestBuyTower] : [];
+  for (let i = towers.length - 1; i >= 0 && skyline.length < 9; i--) {
+    if (towers[i] !== largestBuyTower) skyline.push(towers[i]);
   }
 
   return {
+    kind: 'crypto',
     title: preset.metricTitle,
-    microcopy: preset.metricMicrocopy,
-    metrics: [
-      {
-        label: 'City Value',
-        value: `${formatUsdCompact(cityValue)} represented`,
-        tone: 'accent'
-      },
-      {
-        label: 'Largest Block',
-        value: largestBuyTower
-          ? `${formatUsdCompact(largestBuyTower.usdNotional)} · ${formatCryptoBaseAmount(
-              largestBuyTower.baseVolume,
-              preset.assetTicker
-            )}`
-          : `$0 · 0 ${preset.assetTicker}`
-      },
-      {
-        label: 'Buy Flow (1m)',
-        value: `${formatUsdCompact(currentFlow)} incoming`
-      },
-      {
-        label: 'Flow Trend',
-        value: flowTrend,
-        tone: flowTrendTone
-      }
-    ]
+    microcopy,
+    ticker: preset.assetTicker,
+    accent: preset.theme.primary,
+    skyline: skyline.map(t => t.usdNotional),
+    skylineIds: skyline.map(t => t.sequence),
+    total: formatUsdCompact(cityValue),
+    largest: formatUsdCompact(largestBuyTower?.usdNotional ?? 0),
+    amount: formatCryptoBaseAmount(largestBuyTower?.baseVolume ?? 0, preset.assetTicker),
+    flow: formatUsdCompact(currentFlow),
+    buckets,
+    trend, change
   };
 }
 
@@ -139,36 +151,33 @@ export function deriveBtcCityMetrics({
   towers,
   events,
   preset,
+  feed,
   nowMs = Date.now()
 }: {
-  towers: Array<{ usdNotional: number; btcVolume: number }>;
+  towers: Array<{ usdNotional: number; btcVolume: number; sequence?: number }>;
   events: BlockEvent[];
   preset: CryptoCityPreset;
+  feed?: FeedStatusEvent | null;
   nowMs?: number;
 }) {
   return deriveCryptoCityMetrics({
     towers: towers.map((tower) => ({
       usdNotional: tower.usdNotional,
+      sequence: tower.sequence,
       baseVolume: tower.btcVolume
     })),
     events,
     preset,
+    feed,
     nowMs
   });
 }
 
 export function deriveMarketCityMetrics(snapshot: TopCoinsSnapshot | null): UiMetricPanel {
-  if (!snapshot || snapshot.items.length === 0) {
-    return {
-      title: 'Market City Data',
-      microcopy: 'Waiting for the latest top-traded market snapshot to populate the skyline.',
-      metrics: [
-        { label: 'Top Gainer', value: 'Loading live data' },
-        { label: 'Top Loser', value: 'Loading live data' },
-        { label: 'Top Volume', value: 'Loading live data' },
-        { label: 'Market Breadth', value: 'Loading live data' }
-      ]
-    };
+  const title = 'Market City Data';
+  if (!snapshot?.items.length) {
+    return { kind: 'market', title, market: null, skyline: [], skylineIds: [],
+      microcopy: 'Waiting for the latest market snapshot.' };
   }
 
   let topGainer = snapshot.items[0]!;
@@ -187,29 +196,20 @@ export function deriveMarketCityMetrics(snapshot: TopCoinsSnapshot | null): UiMe
     if (item.priceChangePercent < 0) negative += 1;
   }
 
+  const leaders = snapshot.items.filter(item => item.rankByQuoteVolume <= 9)
+    .sort((a, b) => a.rankByQuoteVolume - b.rankByQuoteVolume);
+  const asOf = snapshot.asOfIso?.slice(0, 16).replace('T', ' ');
   return {
-    title: 'Market City Data',
-    microcopy: 'A live read on winners, laggards, liquidity, and directional breadth across the current universe.',
-    metrics: [
-      {
-        label: 'Top Gainer',
-        value: `${topGainer.symbol} ${formatSignedPercent(topGainer.priceChangePercent)}`,
-        tone: 'positive'
-      },
-      {
-        label: 'Top Loser',
-        value: `${topLoser.symbol} ${formatSignedPercent(topLoser.priceChangePercent)}`,
-        tone: 'negative'
-      },
-      {
-        label: 'Top Volume',
-        value: `${topVolume.symbol} ${formatUsdCompact(topVolume.quoteVolume)}`,
-        tone: 'accent'
-      },
-      {
-        label: 'Market Breadth',
-        value: `${positive} up · ${negative} down`
-      }
-    ]
+    kind: 'market',
+    title,
+    microcopy: asOf ? `Market snapshot · ${asOf} UTC` : 'Market snapshot',
+    skyline: leaders.map(item => item.quoteVolume),
+    skylineIds: leaders.map(item => item.symbol),
+    market: {
+      positive, negative,
+      gainer: { symbol: topGainer.symbol, change: topGainer.priceChangePercent, value: formatSignedPercent(topGainer.priceChangePercent) },
+      loser: { symbol: topLoser.symbol, change: topLoser.priceChangePercent, value: formatSignedPercent(topLoser.priceChangePercent) },
+      volume: { symbol: topVolume.symbol, value: formatUsdCompact(topVolume.quoteVolume) }
+    }
   };
 }

@@ -1,0 +1,112 @@
+[
+  {
+    "shot": "birth",
+    "count": 168,
+    "rate": 1.0714286
+  },
+  {
+    "shot": "old",
+    "count": 83
+  },
+  {
+    "shot": "new",
+    "count": 280
+  },
+  {
+    "shot": "market",
+    "count": 112,
+    "mode": "top200",
+    "rate": 0.9375
+  },
+  {
+    "shot": "hover",
+    "count": 112,
+    "mode": "top200",
+    "rate": 0.9375
+  },
+  {
+    "shot": "choose",
+    "count": 112,
+    "mode": "top200",
+    "rate": 0.9375
+  },
+  {
+    "shot": "coin",
+    "mode": "eth",
+    "index": 0,
+    "tag": "eth",
+    "count": 28,
+    "start": 0,
+    "rate": 1.0714286
+  },
+  {
+    "shot": "coin",
+    "mode": "sol",
+    "index": 1,
+    "tag": "sol",
+    "count": 28,
+    "start": 1,
+    "rate": 1.0714286
+  },
+  {
+    "shot": "coin",
+    "mode": "bnb",
+    "index": 2,
+    "tag": "bnb",
+    "count": 28,
+    "start": 2,
+    "rate": 1.0714286
+  },
+  {
+    "shot": "coin",
+    "mode": "xrp",
+    "index": 3,
+    "tag": "xrp",
+    "count": 28,
+    "start": 3,
+    "rate": 1.0714286
+  },
+  {
+    "shot": "coin",
+    "mode": "lunc",
+    "index": 4,
+    "tag": "lunc",
+    "count": 28,
+    "start": 4,
+    "rate": 1.0714286
+  },
+  {
+    "shot": "coin",
+    "mode": "btc",
+    "index": 5,
+    "tag": "btc",
+    "count": 28,
+    "start": 5,
+    "rate": 1.0714286
+  },
+  {
+    "shot": "press",
+    "count": 112
+  },
+  {
+    "shot": "flight",
+    "tag": "cross",
+    "count": 84,
+    "start": 14.8,
+    "rate": 1.9285714
+  },
+  {
+    "shot": "street",
+    "count": 56,
+    "rate": 1.875
+  },
+  {
+    "shot": "dive",
+    "count": 84
+  },
+  {
+    "shot": "end",
+    "count": 112,
+    "rate": 1.0714286
+  }
+]

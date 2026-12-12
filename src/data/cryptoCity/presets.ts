@@ -59,9 +59,7 @@ export type CryptoCityPreset = {
   mode: CryptoCityMode;
   title: string;
   selectorLabel: string;
-  description: string;
   metricTitle: string;
-  metricMicrocopy: string;
   assetTicker: string;
   assetName: string;
   binanceSymbol: string;
@@ -79,10 +77,7 @@ export const CRYPTO_CITY_PRESETS: Record<CryptoCityMode, CryptoCityPreset> = {
     mode: 'btc',
     title: 'BTC City',
     selectorLabel: 'BTC City',
-    description:
-      'A living city generated from live Bitcoin spot buy activity, where each building reflects market demand as it happens.',
     metricTitle: 'BTC City Data',
-    metricMicrocopy: 'Live Bitcoin spot demand expressed as a city accumulating in real time.',
     assetTicker: 'BTC',
     assetName: 'Bitcoin',
     binanceSymbol: 'BTCUSDT',
@@ -149,10 +144,7 @@ export const CRYPTO_CITY_PRESETS: Record<CryptoCityMode, CryptoCityPreset> = {
     mode: 'eth',
     title: 'ETH City',
     selectorLabel: 'ETH City',
-    description:
-      'A responsive city built from live Ethereum spot buy activity, with a cooler, crystalline skyline shaped by real-time demand.',
     metricTitle: 'ETH City Data',
-    metricMicrocopy: 'Live Ethereum spot demand rendered as a lucid city that compounds in real time.',
     assetTicker: 'ETH',
     assetName: 'Ethereum',
     binanceSymbol: 'ETHUSDT',
@@ -219,10 +211,7 @@ export const CRYPTO_CITY_PRESETS: Record<CryptoCityMode, CryptoCityPreset> = {
     mode: 'sol',
     title: 'SOL City',
     selectorLabel: 'SOL City',
-    description:
-      'A neon city generated from live Solana spot buy activity, where mint and ultraviolet energy map directly onto market demand.',
     metricTitle: 'SOL City Data',
-    metricMicrocopy: 'Live Solana spot demand translated into a fast, luminous city that grows tick by tick.',
     assetTicker: 'SOL',
     assetName: 'Solana',
     binanceSymbol: 'SOLUSDT',
@@ -289,10 +278,7 @@ export const CRYPTO_CITY_PRESETS: Record<CryptoCityMode, CryptoCityPreset> = {
     mode: 'bnb',
     title: 'BNB City',
     selectorLabel: 'BNB City',
-    description:
-      'A bright, high-signal city generated from live BNB spot buy activity, where yellow energy maps demand into a sharply lit skyline.',
     metricTitle: 'BNB City Data',
-    metricMicrocopy: 'Live BNB spot demand expressed as a luminous city accumulating in real time.',
     assetTicker: 'BNB',
     assetName: 'BNB',
     binanceSymbol: 'BNBUSDT',
@@ -359,10 +345,7 @@ export const CRYPTO_CITY_PRESETS: Record<CryptoCityMode, CryptoCityPreset> = {
     mode: 'xrp',
     title: 'XRP City',
     selectorLabel: 'XRP City',
-    description:
-      'A minimal, high-contrast city generated from live XRP spot buy activity, where neutral whites and graphite tones reflect flow with precision.',
     metricTitle: 'XRP City Data',
-    metricMicrocopy: 'Live XRP spot demand rendered as a clean monochrome city that builds in real time.',
     assetTicker: 'XRP',
     assetName: 'XRP',
     binanceSymbol: 'XRPUSDT',
@@ -429,10 +412,7 @@ export const CRYPTO_CITY_PRESETS: Record<CryptoCityMode, CryptoCityPreset> = {
     mode: 'lunc',
     title: 'LUNC City',
     selectorLabel: 'LUNC City',
-    description:
-      'A vivid blue city generated from live Terra Classic spot buy activity, where brighter electric tones separate it clearly from ETH while preserving a fast, technical feel.',
     metricTitle: 'LUNC City Data',
-    metricMicrocopy: 'Live Terra Classic spot demand translated into a bright blue city growing tick by tick.',
     assetTicker: 'LUNC',
     assetName: 'Terra Classic',
     binanceSymbol: 'LUNCUSDT',

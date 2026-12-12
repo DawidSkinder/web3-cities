@@ -1,9 +1,5 @@
 import { MathUtils, Vector3 } from 'three';
 
-const CAMERA_CLEARANCE_PAD = 4.4;
-const CAMERA_CLEARANCE_Y = 9.2;
-const MAX_DOWNWARD_PITCH_DEG = 38;
-
 export type CinematicFlyoverSceneKind = 'crypto' | 'market';
 
 export type CinematicFlyoverTarget = {
@@ -14,1168 +10,401 @@ export type CinematicFlyoverTarget = {
   radius?: number;
 };
 
-export type CinematicFlyoverObstacle = {
-  sequence?: number;
-  x: number;
-  z: number;
-  height: number;
-  radius: number;
-};
-
-type CinematicFlyoverSourceTarget = CinematicFlyoverTarget & {
-  baseW?: number;
-  baseD?: number;
+export type FlyoverTower = CinematicFlyoverTarget & {
   footprintX?: number;
   footprintZ?: number;
+  usdNotional?: number;
   priceChangePercent?: number;
   quoteVolume24h?: number;
-  usdNotional?: number;
-  logUsd?: number;
-  intensity?: number;
-  isHero?: boolean;
-  heroMult?: number;
   isTopGainer?: boolean;
   isTopVolume?: boolean;
-  emittedAt?: number;
-  districtId?: number;
-  rank?: number;
 };
 
-type Point3 = {
-  x: number;
-  y: number;
-  z: number;
-};
-
-type Direction2 = {
-  x: number;
-  z: number;
-};
-
-type SceneCenter = {
-  x: number;
-  z: number;
-};
-
-type WeightedTarget = CinematicFlyoverTarget & {
-  importanceScore: number;
-  radialScore: number;
-  angleFromCenter: number;
-  heightScore: number;
-  notionalScore: number;
-  intensityScore: number;
-  positiveChangeScore: number;
-  volumeScore: number;
-  recencyScore: number;
-  rankScore: number;
-  districtStrength: number;
-  isHero: boolean;
-  heroMult: number;
-  isTopGainer: boolean;
-  isTopVolume: boolean;
-  districtId?: number;
-};
-
-type FlyoverEase = 'slow' | 'glide' | 'surge' | 'calm';
-
-type FlyoverKeyframe = {
-  time: number;
-  position: Point3;
-  target: Point3;
-  ease: FlyoverEase;
-};
-
-type RingAnchor = {
-  obstacle: CinematicFlyoverObstacle | null;
+type Point = { x: number; z: number };
+export type FlyoverPark = Point & { w: number; d: number };
+type Shot = Point & {
   angle: number;
-  radial: number;
+  distance: number;
+  elevation: number;
+  lookY: number;
 };
-
-type CanyonShot = {
-  startPosition: Point3;
-  startTarget: Point3;
-  endPosition: Point3;
-  endTarget: Point3;
-};
+type Obstacle = Required<CinematicFlyoverTarget>;
 
 export type CinematicFlyoverPlan = {
-  keyframes: FlyoverKeyframe[];
+  track: Shot[];
   totalDuration: number;
-  obstacles: CinematicFlyoverObstacle[];
+  secondsPerSpan: number;
+  surveyed: number;
+  ascent?: { first: number; frame: number; lead: Obstacle };
 };
 
-const targetScratch = new Vector3();
-const directionScratch = new Vector3();
+const { clamp, lerp } = MathUtils;
+const origin = { x: 0, z: 0 };
 
-function point(x: number, y: number, z: number): Point3 {
-  return { x, y, z };
+function footprintRadius(tower: FlyoverTower) {
+  // Include the widest podium and leave room for the near plane.
+  return tower.radius ?? Math.max(1, Math.hypot(tower.footprintX ?? 2, tower.footprintZ ?? 2) * 0.6);
 }
 
-function setVector(out: Vector3, input: Point3) {
-  out.set(input.x, input.y, input.z);
+function asObstacle(tower: FlyoverTower): Obstacle {
+  const { sequence, x, z, height } = tower;
+  return { sequence, x, z, height, radius: footprintRadius(tower) };
 }
 
-function clamp01(value: number) {
-  return MathUtils.clamp(value, 0, 1);
+/** The skyline lead and the activity the viewer sees on the way in, fixed at departure. */
+export function pickCinematicFlyoverTargets(
+  towers: readonly FlyoverTower[], { mode }: { mode: CinematicFlyoverSceneKind }
+): CinematicFlyoverTarget[] {
+  if (!towers.length) return [];
+  const market = mode === 'market';
+  const score = (t: FlyoverTower) => market ? t.priceChangePercent ?? t.height : t.height;
+  const lead = (market && towers.find(t => t.isTopGainer)) ||
+    towers.reduce((a, b) => score(b) >= score(a) ? b : a);
+  const rest = towers.filter(t => t.sequence !== lead.sequence);
+  if (!rest.length) return [asObstacle(lead)];
+  const activity = (t: FlyoverTower) => market ? t.quoteVolume24h ?? 0 : t.usdNotional ?? t.height;
+  const second = (market && rest.find(t => t.isTopVolume)) ||
+    rest.reduce((a, b) => activity(b) > activity(a) ? b : a);
+  return [asObstacle(lead), asObstacle(second)];
 }
 
-function normalizeDirection2(x: number, z: number, fallbackX = 0, fallbackZ = 1): Direction2 {
-  const length = Math.hypot(x, z);
-  if (length > 0.001) {
-    return { x: x / length, z: z / length };
-  }
-
-  const fallbackLength = Math.hypot(fallbackX, fallbackZ);
-  if (fallbackLength > 0.001) {
-    return { x: fallbackX / fallbackLength, z: fallbackZ / fallbackLength };
-  }
-
-  return { x: 0, z: 1 };
+function shot(focus: Point, angle: number, distance: number, elevation: number, lookY: number): Shot {
+  return { ...offset(focus, angle, distance), angle, distance, elevation, lookY };
 }
 
-function angleOf(x: number, z: number) {
-  return Math.atan2(x, z);
+function offset(from: Point, angle: number, along: number, across = 0): Point {
+  const x = Math.sin(angle), z = Math.cos(angle);
+  return { x: from.x + x * along + z * across, z: from.z + z * along - x * across };
 }
 
-function angleDelta(a: number, b: number) {
-  let delta = a - b;
-  while (delta > Math.PI) delta -= Math.PI * 2;
-  while (delta < -Math.PI) delta += Math.PI * 2;
-  return delta;
+// Travel shots specify the camera itself. The heading can lead the path through a bend.
+function travel(eye: Point, angle: number, distance: number, elevation: number, lookY: number): Shot {
+  return { ...eye, angle, distance, elevation, lookY };
 }
 
-function smoothstep01(value: number) {
-  const t = clamp01(value);
-  return t * t * (3 - 2 * t);
+function mix(a: Point, b: Point, weight: number): Point {
+  return { x: lerp(a.x, b.x, weight), z: lerp(a.z, b.z, weight) };
 }
 
-function smootherstep01(value: number) {
-  const t = clamp01(value);
-  return t * t * t * (t * (t * 6 - 15) + 10);
+// Uniform cubic B-spline. Adjacent spans share velocity and acceleration. Extrapolating
+// the two outside controls makes the endpoints exact without braking at each shot.
+function evaluate(track: Shot[], time: number, position: Vector3, target: Vector3) {
+  const i = Math.min(Math.floor(time), track.length - 2);
+  const t = time - i, u = 1 - t;
+  const a = track[Math.max(i - 1, 0)], b = track[i], c = track[i + 1], d = track[Math.min(i + 2, track.length - 1)];
+  let wa = u * u * u / 6, wd = t * t * t / 6;
+  let wb = (4 - 6 * t * t + 3 * t * t * t) / 6;
+  let wc = (4 - 6 * u * u + 3 * u * u * u) / 6;
+  if (i === 0) { wb += 2 * wa; wc -= wa; wa = 0; }
+  if (i === track.length - 2) { wc += 2 * wd; wb -= wd; wd = 0; }
+  const x = wa * a.x + wb * b.x + wc * c.x + wd * d.x;
+  const z = wa * a.z + wb * b.z + wc * c.z + wd * d.z;
+  const height = wa * a.elevation + wb * b.elevation + wc * c.elevation + wd * d.elevation;
+  const look = wa * a.lookY + wb * b.lookY + wc * c.lookY + wd * d.lookY;
+  const angle = wa * a.angle + wb * b.angle + wc * c.angle + wd * d.angle;
+  const distance = wa * a.distance + wb * b.distance + wc * c.distance + wd * d.distance;
+  position.set(x, height, z);
+  target.set(x - Math.sin(angle) * distance, look, z - Math.cos(angle) * distance);
 }
 
-function easeInOutCubic01(value: number) {
-  const t = clamp01(value);
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-}
-
-function easeInOutSine01(value: number) {
-  const t = clamp01(value);
-  return -(Math.cos(Math.PI * t) - 1) / 2;
-}
-
-function easeSegment(kind: FlyoverEase, value: number) {
-  switch (kind) {
-    case 'slow':
-      return smootherstep01(value);
-    case 'surge':
-      return easeInOutCubic01(value);
-    case 'calm':
-      return easeInOutSine01(value);
-    case 'glide':
-    default:
-      return smoothstep01(value);
-  }
-}
-
-function catmullRomScalar(p0: number, p1: number, p2: number, p3: number, t: number) {
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
-}
-
-function distance2D(left: { x: number; z: number }, right: { x: number; z: number }) {
-  return Math.hypot(left.x - right.x, left.z - right.z);
-}
-
-function percentile(values: readonly number[], q: number) {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((left, right) => left - right);
-  const clamped = clamp01(q);
-  const index = (sorted.length - 1) * clamped;
-  const lower = Math.floor(index);
-  const upper = Math.min(sorted.length - 1, lower + 1);
-  const blend = index - lower;
-  return MathUtils.lerp(sorted[lower], sorted[upper], blend);
-}
-
-function normalizeMetric(value: number | undefined, min: number, max: number) {
-  if (!Number.isFinite(value)) return 0;
-  if (max <= min + 1e-6) return 1;
-  return clamp01(((value ?? 0) - min) / (max - min));
-}
-
-function computeSelectionRadius(target: CinematicFlyoverSourceTarget) {
-  if (Number.isFinite(target.radius)) {
-    return Math.max(2.8, target.radius ?? 0);
-  }
-  return Math.max(
-    2.8,
-    (target.baseW ?? 0) * 0.52,
-    (target.baseD ?? 0) * 0.52,
-    (target.footprintX ?? 0) * 0.34,
-    (target.footprintZ ?? 0) * 0.34,
-    2.6 + target.height * 0.055
-  );
-}
-
-function computeSceneCenter(items: readonly { x: number; z: number; height: number }[]): SceneCenter {
-  if (items.length === 0) return { x: 0, z: 0 };
-
-  let weightedX = 0;
-  let weightedZ = 0;
-  let totalWeight = 0;
-  for (const item of items) {
-    const weight = Math.max(1, Math.sqrt(Math.max(0, item.height)));
-    weightedX += item.x * weight;
-    weightedZ += item.z * weight;
-    totalWeight += weight;
-  }
-
-  if (totalWeight <= 1e-6) return { x: 0, z: 0 };
-  return {
-    x: weightedX / totalWeight,
-    z: weightedZ / totalWeight
-  };
-}
-
-function computeSceneRadius(center: SceneCenter, items: readonly { x: number; z: number; radius?: number }[]) {
-  let radius = 18;
-  for (const item of items) {
-    radius = Math.max(radius, Math.hypot(item.x - center.x, item.z - center.z) + Math.max(0, item.radius ?? 0));
-  }
-  return radius;
-}
-
-function computeObstacleSafeY(x: number, z: number, baseY: number, obstacles: readonly CinematicFlyoverObstacle[]) {
-  void x;
-  void z;
-  void obstacles;
-  return Math.max(4, baseY);
-}
-
-function enforceDownwardPitchLimit(position: Vector3, target: Vector3) {
-  const drop = position.y - target.y;
-  if (drop <= 0) return;
-
-  const horizontalX = target.x - position.x;
-  const horizontalZ = target.z - position.z;
-  const horizontalDistance = Math.hypot(horizontalX, horizontalZ);
-  const minHorizontalDistance = drop / Math.tan(MathUtils.degToRad(MAX_DOWNWARD_PITCH_DEG));
-  if (horizontalDistance >= minHorizontalDistance) return;
-
-  const direction = normalizeDirection2(horizontalX, horizontalZ, horizontalX, horizontalZ);
-  target.x = position.x + direction.x * minHorizontalDistance;
-  target.z = position.z + direction.z * minHorizontalDistance;
-}
-
-function liftShotPosition(
-  targetX: number,
-  targetZ: number,
-  targetY: number,
-  candidateX: number,
-  candidateZ: number,
-  candidateY: number,
-  minDistance: number,
-  obstacles: readonly CinematicFlyoverObstacle[],
-  safeMaxY: number
+export function sampleCinematicFlyoverPlan(
+  plan: CinematicFlyoverPlan, seconds: number, position: Vector3, target: Vector3
 ) {
-  const direction = normalizeDirection2(candidateX - targetX, candidateZ - targetZ, 0, 1);
-  const currentDistance = Math.max(0.001, Math.hypot(candidateX - targetX, candidateZ - targetZ));
-  const requiredDistance = Math.max(minDistance, (candidateY - targetY) / Math.tan(MathUtils.degToRad(32)));
-  const finalDistance = Math.max(currentDistance, requiredDistance);
-  const x = targetX + direction.x * finalDistance;
-  const z = targetZ + direction.z * finalDistance;
-  const y = MathUtils.clamp(computeObstacleSafeY(x, z, candidateY, obstacles), 8, safeMaxY + 42);
-  return point(x, y, z);
+  const time = clamp(seconds / plan.secondsPerSpan, 0, plan.track.length - 1);
+  evaluate(plan.track, time, position, target);
+  return { complete: seconds >= plan.totalDuration };
 }
 
-function normalizeObstacle(obstacle: CinematicFlyoverObstacle): CinematicFlyoverObstacle {
-  return {
-    sequence: obstacle.sequence,
-    x: obstacle.x,
-    z: obstacle.z,
-    height: Math.max(0, obstacle.height),
-    radius: Math.max(2.8, obstacle.radius)
-  };
-}
-
-function orderTargetsForRoute<T extends { x: number; z: number; importanceScore: number; radialScore: number }>(
-  targets: readonly T[],
-  start: { x: number; z: number }
-) {
-  if (targets.length <= 1) return [...targets];
-
-  const remaining = [...targets];
-  const ordered: T[] = [];
-  let current = start;
-
-  while (remaining.length > 0) {
-    let bestIndex = 0;
-    let bestScore = -Infinity;
-
-    for (let index = 0; index < remaining.length; index += 1) {
-      const candidate = remaining[index];
-      const distance = Math.max(1, distance2D(current, candidate));
-      const score = candidate.importanceScore * 0.72 + candidate.radialScore * 0.18 - distance * 0.012;
-      if (score > bestScore) {
-        bestScore = score;
-        bestIndex = index;
-      }
-    }
-
-    const selected = remaining.splice(bestIndex, 1)[0];
-    ordered.push(selected);
-    current = selected;
+/** How much of the sightline to the subject is interrupted by nearer roofs? */
+function obstructions(camera: Vector3, aim: Vector3, towers: readonly Obstacle[], subject?: number) {
+  const dx = aim.x - camera.x, dz = aim.z - camera.z;
+  const lengthSq = dx * dx + dz * dz;
+  let cost = 0;
+  for (const tower of towers) {
+    if (tower.sequence === subject) continue;
+    const x = tower.x - camera.x, z = tower.z - camera.z;
+    const t = (x * dx + z * dz) / lengthSq;
+    if (t < 0 || t >= 1) continue;
+    const margin = tower.radius + 1;
+    const side = x * dz - z * dx;
+    if (side * side > margin * margin * lengthSq) continue;
+    const clearance = lerp(camera.y, aim.y, t) - tower.height;
+    if (clearance < 2) cost += (1.2 - t) * clamp((2 - clearance) / 4, 0, 1);
   }
-
-  return ordered;
+  return cost;
 }
 
-function buildWeightedTargets(
-  towers: readonly CinematicFlyoverSourceTarget[],
-  sceneKind: CinematicFlyoverSceneKind
-): { weighted: WeightedTarget[]; center: SceneCenter; sceneRadius: number } {
-  if (towers.length === 0) {
-    return { weighted: [], center: { x: 0, z: 0 }, sceneRadius: 18 };
-  }
-
-  const normalized = towers.map((tower) => ({
-    ...tower,
-    radius: computeSelectionRadius(tower)
-  }));
-  const center = computeSceneCenter(normalized);
-  const sceneRadius = computeSceneRadius(center, normalized);
-  const heights = normalized.map((tower) => tower.height);
-  const notionals = normalized.map((tower) => tower.usdNotional ?? tower.logUsd ?? 0);
-  const intensities = normalized.map((tower) => tower.intensity ?? 0);
-  const changes = normalized.map((tower) => tower.priceChangePercent ?? 0);
-  const volumes = normalized.map((tower) => tower.quoteVolume24h ?? 0);
-  const ranks = normalized.map((tower) => tower.rank ?? 0);
-  const emittedAtValues = normalized.map((tower) => tower.emittedAt ?? 0);
-  const minHeight = Math.min(...heights);
-  const maxHeight = Math.max(...heights);
-  const minNotional = Math.min(...notionals);
-  const maxNotional = Math.max(...notionals);
-  const minIntensity = Math.min(...intensities);
-  const maxIntensity = Math.max(...intensities);
-  const minChange = Math.min(...changes);
-  const maxChange = Math.max(...changes);
-  const minVolume = Math.min(...volumes);
-  const maxVolume = Math.max(...volumes);
-  const minRank = Math.min(...ranks);
-  const maxRank = Math.max(...ranks);
-  const minEmittedAt = Math.min(...emittedAtValues);
-  const maxEmittedAt = Math.max(...emittedAtValues);
-  const districtCounts = new Map<number, number>();
-  for (const tower of normalized) {
-    if (tower.districtId == null) continue;
-    districtCounts.set(tower.districtId, (districtCounts.get(tower.districtId) ?? 0) + 1);
-  }
-  const maxDistrictCount = Math.max(1, ...districtCounts.values());
-
-  return {
-    center,
-    sceneRadius,
-    weighted: normalized.map((tower) => {
-      const heightN = normalizeMetric(tower.height, minHeight, maxHeight);
-      const notionalN = normalizeMetric(tower.usdNotional ?? tower.logUsd ?? 0, minNotional, maxNotional);
-      const intensityN = normalizeMetric(tower.intensity ?? 0, minIntensity, maxIntensity);
-      const changeN = normalizeMetric(tower.priceChangePercent ?? 0, minChange, maxChange);
-      const positiveChangeN = normalizeMetric(Math.max(0, tower.priceChangePercent ?? 0), 0, Math.max(0.001, maxChange));
-      const volumeN = normalizeMetric(tower.quoteVolume24h ?? 0, minVolume, maxVolume);
-      const recencyN = normalizeMetric(tower.emittedAt ?? 0, minEmittedAt, maxEmittedAt);
-      const rankN =
-        Number.isFinite(tower.rank) && maxRank > minRank
-          ? 1 - normalizeMetric(tower.rank ?? maxRank, minRank, maxRank)
-          : Number.isFinite(tower.rank)
-            ? 1
-            : 0;
-      const radialDistance = Math.hypot(tower.x - center.x, tower.z - center.z);
-      const radialScore = clamp01(radialDistance / Math.max(18, sceneRadius));
-      const angleFromCenter = angleOf(tower.x - center.x, tower.z - center.z);
-      const districtStrength =
-        tower.districtId == null ? 0 : clamp01((districtCounts.get(tower.districtId) ?? 0) / Math.max(1, maxDistrictCount));
-
-      const cryptoScore =
-        heightN * 1.16 +
-        notionalN * 1.28 +
-        intensityN * 0.88 +
-        recencyN * 0.38 +
-        (tower.isHero ? 0.72 : 0) +
-        (tower.heroMult ?? 0) * 0.18 +
-        radialScore * 0.2;
-      const marketScore =
-        positiveChangeN * 1.34 +
-        heightN * 0.94 +
-        volumeN * 1.08 +
-        rankN * 0.28 +
-        radialScore * 0.24 +
-        (tower.isTopGainer ? 0.88 : 0) +
-        (tower.isTopVolume ? 0.68 : 0) +
-        Math.max(0, changeN - 0.35) * 0.24;
-
-      return {
-        sequence: tower.sequence,
-        x: tower.x,
-        z: tower.z,
-        height: tower.height,
-        radius: tower.radius,
-        importanceScore: sceneKind === 'crypto' ? cryptoScore : marketScore,
-        radialScore,
-        angleFromCenter,
-        heightScore: heightN,
-        notionalScore: notionalN,
-        intensityScore: intensityN,
-        positiveChangeScore: positiveChangeN,
-        volumeScore: volumeN,
-        recencyScore: recencyN,
-        rankScore: rankN,
-        districtStrength,
-        isHero: Boolean(tower.isHero),
-        heroMult: tower.heroMult ?? 0,
-        isTopGainer: Boolean(tower.isTopGainer),
-        isTopVolume: Boolean(tower.isTopVolume),
-        districtId: tower.districtId
-      };
-    })
-  };
-}
-
-function chooseBestCandidate(
-  candidates: readonly WeightedTarget[],
-  selected: readonly WeightedTarget[],
-  center: SceneCenter,
-  sceneRadius: number,
-  evaluator: (candidate: WeightedTarget) => number,
-  minimumSpacing: number,
-  preferredAngle?: number
-) {
-  let best: WeightedTarget | null = null;
-  let bestScore = -Infinity;
-
-  for (const candidate of candidates) {
-    if (selected.some((entry) => entry.sequence === candidate.sequence)) continue;
-
-    let nearestDistance = Infinity;
-    let nearestAngleDelta = Math.PI;
-    let sameDistrict = false;
-    for (const entry of selected) {
-      const distance = distance2D(candidate, entry);
-      nearestDistance = Math.min(nearestDistance, distance);
-      nearestAngleDelta = Math.min(nearestAngleDelta, Math.abs(angleDelta(candidate.angleFromCenter, entry.angleFromCenter)));
-      sameDistrict = sameDistrict || (candidate.districtId != null && entry.districtId != null && candidate.districtId === entry.districtId);
-    }
-
-    if (nearestDistance < minimumSpacing * 0.58) continue;
-
-    const distanceScore = Number.isFinite(nearestDistance) ? clamp01(nearestDistance / Math.max(1, sceneRadius)) : 1;
-    const angleScore = selected.length === 0 ? 1 : clamp01(nearestAngleDelta / Math.PI);
-    const preferredAngleScore =
-      preferredAngle == null ? 0 : 1 - clamp01(Math.abs(angleDelta(candidate.angleFromCenter, preferredAngle)) / Math.PI);
-    const centerDistance = Math.hypot(candidate.x - center.x, candidate.z - center.z);
-    const centerScore = clamp01(centerDistance / Math.max(18, sceneRadius));
-    const districtBonus = sameDistrict ? -0.18 : 0.12;
-    const clusterPenalty = nearestDistance < minimumSpacing ? (minimumSpacing - nearestDistance) / minimumSpacing : 0;
-
-    const score =
-      evaluator(candidate) +
-      distanceScore * 0.32 +
-      angleScore * 0.34 +
-      centerScore * 0.18 +
-      preferredAngleScore * 0.32 +
-      districtBonus -
-      clusterPenalty * 1.25;
-
-    if (score > bestScore) {
-      bestScore = score;
-      best = candidate;
+// Prefer a grove with a clear view through the trees towards the skyline. Some
+// early Crypto cities have no parks, or only an enclosed one behind a tall block.
+function parkApproach(parks: readonly FlyoverPark[], towers: Obstacle[], angle: number, radius: number) {
+  let best: { park: FlyoverPark; sweep: number; distance: number } | undefined;
+  let bestCost = Infinity;
+  for (const park of parks) {
+    const bearing = Math.atan2(park.x, park.z);
+    const sweep = MathUtils.euclideanModulo(bearing - angle, Math.PI * 2);
+    if (sweep < 0.52 || sweep > 3.2 || Math.hypot(park.x, park.z) < radius * 0.58) continue;
+    const distance = clamp(Math.max(park.w, park.d) * 1.45, 6, 12);
+    const x = Math.sin(bearing), z = Math.cos(bearing);
+    if (towers.some(t => {
+      const dx = t.x - park.x, dz = t.z - park.z;
+      const along = clamp(dx * x + dz * z, 0, distance * 1.8);
+      return Math.hypot(dx - along * x, dz - along * z) < t.radius + 2;
+    })) continue;
+    const cost = Math.abs(sweep - 1.95) - distance * 0.06 + Math.hypot(park.x, park.z) / radius;
+    if (cost < bestCost) {
+      bestCost = cost;
+      best = { park, sweep, distance };
     }
   }
-
   return best;
 }
 
-function chooseFromPreferredPool(
-  candidates: readonly WeightedTarget[],
-  selected: readonly WeightedTarget[],
-  center: SceneCenter,
-  sceneRadius: number,
-  evaluator: (candidate: WeightedTarget) => number,
-  minimumSpacing: number,
-  preferredAngle?: number
-) {
-  if (candidates.length === 0) return null;
-  return chooseBestCandidate(candidates, selected, center, sceneRadius, evaluator, minimumSpacing, preferredAngle);
-}
-
-export function pickCinematicFlyoverTargets<T extends CinematicFlyoverSourceTarget>(
-  towers: readonly T[],
-  options: {
-    mode?: CinematicFlyoverSceneKind;
-    limit?: number;
-  } = {}
-): CinematicFlyoverTarget[] {
-  const sceneKind = options.mode ?? 'crypto';
-  const requestedLimit = Math.max(3, Math.min(5, options.limit ?? 5));
-  const { weighted, center, sceneRadius } = buildWeightedTargets(towers, sceneKind);
-  if (weighted.length === 0) return [];
-
-  const minimumSpacing = sceneKind === 'crypto' ? Math.max(12, sceneRadius * 0.2) : Math.max(14, sceneRadius * 0.24);
-  const selected: WeightedTarget[] = [];
-  const tallestHeight = Math.max(...weighted.map((candidate) => candidate.height));
-
-  if (sceneKind === 'crypto') {
-    const tallestPool = weighted.filter((candidate) => candidate.height >= tallestHeight - 0.001);
-    const primary = chooseFromPreferredPool(
-      tallestPool.length > 0 ? tallestPool : weighted,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) => candidate.heightScore * 1.8 + candidate.importanceScore * 0.42 + candidate.radialScore * 0.18,
-      minimumSpacing
-    );
-    if (primary) selected.push(primary);
-
-    const strongBuyPool = weighted.filter(
-      (candidate) =>
-        candidate.isHero ||
-        candidate.heroMult > 1.05 ||
-        candidate.notionalScore >= 0.72 ||
-        candidate.intensityScore >= 0.68
-    );
-    const strongBuy = chooseFromPreferredPool(
-      strongBuyPool.length > 0 ? strongBuyPool : weighted,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) =>
-        candidate.notionalScore * 1.48 +
-        candidate.intensityScore * 1.08 +
-        candidate.recencyScore * 0.62 +
-        (candidate.isHero ? 0.52 : 0) +
-        candidate.heroMult * 0.18 +
-        candidate.importanceScore * 0.24,
-      minimumSpacing,
-      primary ? primary.angleFromCenter + Math.PI * 0.24 : undefined
-    );
-    if (strongBuy) selected.push(strongBuy);
-
-    const broadHero = chooseFromPreferredPool(
-      weighted,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) => candidate.importanceScore + candidate.radialScore * 0.28,
-      minimumSpacing,
-      primary ? primary.angleFromCenter + Math.PI : undefined
-    );
-    if (broadHero) selected.push(broadHero);
-
-    const emergingPool = weighted.filter(
-      (candidate) =>
-        candidate.recencyScore >= 0.45 ||
-        candidate.districtStrength >= 0.6 ||
-        (candidate.heightScore >= 0.28 && candidate.heightScore <= 0.82)
-    );
-    const emerging = chooseFromPreferredPool(
-      emergingPool.length > 0 ? emergingPool : weighted,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) =>
-        candidate.recencyScore * 1.04 +
-        candidate.districtStrength * 0.78 +
-        candidate.importanceScore * 0.44 +
-        (1 - Math.abs(candidate.radialScore - 0.58)) * 0.52,
-      minimumSpacing * 0.92,
-      primary ? primary.angleFromCenter - Math.PI * 0.42 : undefined
-    );
-    if (emerging) selected.push(emerging);
-  } else {
-    const topGainerPool = weighted.filter((candidate) => candidate.isTopGainer || candidate.positiveChangeScore >= 0.82);
-    const primary = chooseFromPreferredPool(
-      topGainerPool.length > 0 ? topGainerPool : weighted,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) => candidate.positiveChangeScore * 1.72 + candidate.importanceScore * 0.56 + candidate.heightScore * 0.22,
-      minimumSpacing
-    );
-    if (primary) selected.push(primary);
-
-    const tallestPool = weighted.filter((candidate) => candidate.height >= tallestHeight - 0.001);
-    const tallest = chooseFromPreferredPool(
-      tallestPool.length > 0 ? tallestPool : weighted,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) => candidate.heightScore * 1.84 + candidate.importanceScore * 0.34,
-      minimumSpacing * 0.92,
-      primary ? primary.angleFromCenter + Math.PI * 0.14 : undefined
-    );
-    if (tallest) selected.push(tallest);
-
-    const topVolumePool = weighted.filter((candidate) => candidate.isTopVolume || candidate.volumeScore >= 0.82);
-    const topVolume = chooseFromPreferredPool(
-      topVolumePool,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) => candidate.volumeScore * 1.54 + candidate.importanceScore * 0.46 + candidate.radialScore * 0.18,
-      minimumSpacing,
-      primary ? primary.angleFromCenter - Math.PI * 0.4 : undefined
-    );
-    if (topVolume && (topVolume.isTopVolume || topVolume.volumeScore >= 0.82)) selected.push(topVolume);
-
-    const oppositeSide = chooseFromPreferredPool(
-      weighted,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) => candidate.importanceScore + candidate.radialScore * 0.32,
-      minimumSpacing,
-      primary ? primary.angleFromCenter + Math.PI : undefined
-    );
-    if (oppositeSide) selected.push(oppositeSide);
-  }
-
-  while (selected.length < Math.min(requestedLimit, weighted.length)) {
-    const preferredAngle =
-      selected.length === 0
-        ? undefined
-        : selected[0].angleFromCenter + (selected.length % 2 === 0 ? Math.PI * 0.62 : -Math.PI * 0.48);
-    const filler = chooseFromPreferredPool(
-      weighted,
-      selected,
-      center,
-      sceneRadius,
-      (candidate) => candidate.importanceScore + candidate.radialScore * 0.22,
-      minimumSpacing * 0.9,
-      preferredAngle
-    );
-    if (!filler) break;
-    selected.push(filler);
-  }
-
-  const primary = selected[0] ?? weighted[0];
-  const secondaries = orderTargetsForRoute(selected.slice(1), primary);
-  return [primary, ...secondaries].slice(0, requestedLimit).map(({ sequence, x, z, height, radius }) => ({
-    sequence,
-    x,
-    z,
-    height,
-    radius
-  }));
-}
-
-function buildRevealDirection(center: SceneCenter, primary: CinematicFlyoverTarget, secondaries: readonly CinematicFlyoverTarget[]) {
-  const heroVector = normalizeDirection2(primary.x - center.x, primary.z - center.z, 0.74, -0.62);
-  const fallbackTurn = secondaries.length > 0 ? angleDelta(angleOf(secondaries[0].x - center.x, secondaries[0].z - center.z), angleOf(heroVector.x, heroVector.z)) : 0;
-  const turnSign = fallbackTurn === 0 ? (primary.x >= center.x ? 1 : -1) : fallbackTurn >= 0 ? 1 : -1;
-  return {
-    outward: normalizeDirection2(-heroVector.x, -heroVector.z, -0.74, 0.62),
-    turnSign
-  };
-}
-
-function buildOuterRingCandidates(
-  obstacles: readonly CinematicFlyoverObstacle[],
-  center: SceneCenter,
-  sceneRadius: number,
-  maxY: number
-) {
-  const heights = obstacles.map((obstacle) => obstacle.height);
-  const lowBand = percentile(heights, 0.22);
-  const highBand = percentile(heights, 0.68);
-  return obstacles.filter((obstacle) => {
-    const radial = Math.hypot(obstacle.x - center.x, obstacle.z - center.z);
-    return radial >= sceneRadius * 0.52 && radial <= sceneRadius * 1.08 && obstacle.height >= lowBand && obstacle.height <= Math.max(lowBand, highBand) && obstacle.height <= maxY * 0.82;
-  });
-}
-
-function pickRingAnchor(
-  candidates: readonly CinematicFlyoverObstacle[],
-  center: SceneCenter,
-  sceneRadius: number,
-  desiredAngle: number
-): RingAnchor {
-  let best: CinematicFlyoverObstacle | null = null;
-  let bestScore = -Infinity;
-
-  for (const candidate of candidates) {
-    const radial = Math.hypot(candidate.x - center.x, candidate.z - center.z);
-    const angle = angleOf(candidate.x - center.x, candidate.z - center.z);
-    const score =
-      (1 - clamp01(Math.abs(angleDelta(angle, desiredAngle)) / Math.PI)) * 1.2 +
-      clamp01(radial / Math.max(18, sceneRadius)) * 0.42 +
-      clamp01(candidate.height / 48) * 0.16;
-
-    if (score > bestScore) {
-      bestScore = score;
-      best = candidate;
+// Pick a corridor across the middle. A slightly off-axis crossing is often much
+// lower and more interesting than a straight line through the tallest block.
+function crossing(entry: Point, angle: number, radius: number, towers: Obstacle[], height: number) {
+  let best = { direction: angle, shift: 0 }, bestCost = Infinity;
+  for (let turn = -2; turn <= 2; turn++) {
+    const direction = angle + turn * 0.14;
+    const x = Math.sin(direction), z = Math.cos(direction);
+    for (let lane = -3; lane <= 3; lane++) {
+      const shift = lane * radius * 0.07;
+      let cost = (turn * turn + lane * lane) * 0.35;
+      // Penalise sharp sidesteps between the park and the avenue.
+      cost += 12 * ((entry.x * z - entry.z * x - shift) / radius) ** 2;
+      for (const t of towers) {
+        const along = t.x * x + t.z * z;
+        if (along < -0.36 * radius || along > radius) continue;
+        const margin = Math.abs(t.x * z - t.z * x - shift) - t.radius;
+        if (margin < 4) cost += (4 - margin) * Math.max(0, t.height + 3 - height);
+      }
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = { direction, shift };
+      }
     }
   }
-
-  return {
-    obstacle: best,
-    angle: desiredAngle,
-    radial: best ? Math.hypot(best.x - center.x, best.z - center.z) : sceneRadius * 0.82
-  };
+  return best;
 }
 
-function buildRingShot(
-  anchor: RingAnchor,
-  center: SceneCenter,
-  sceneRadius: number,
-  safeMaxY: number,
-  obstacles: readonly CinematicFlyoverObstacle[],
-  turnSign: number
-) {
-  const obstacle = anchor.obstacle;
-  const radialDir = obstacle
-    ? normalizeDirection2(obstacle.x - center.x, obstacle.z - center.z, Math.sin(anchor.angle), Math.cos(anchor.angle))
-    : normalizeDirection2(Math.sin(anchor.angle), Math.cos(anchor.angle), 0, 1);
-  const tangent = { x: radialDir.z * turnSign, z: -radialDir.x * turnSign };
-  const subjectX = obstacle ? obstacle.x : center.x + radialDir.x * anchor.radial;
-  const subjectZ = obstacle ? obstacle.z : center.z + radialDir.z * anchor.radial;
-  const subjectY = obstacle ? MathUtils.clamp(obstacle.height * 0.44 + 7, 4.8, safeMaxY + 8) : MathUtils.clamp(safeMaxY * 0.24 + 5, 4.8, safeMaxY + 8);
-  const standOff = obstacle ? obstacle.radius + 10 : Math.max(14, sceneRadius * 0.2);
-  const cameraX = subjectX + radialDir.x * standOff + tangent.x * Math.max(4.5, standOff * 0.32);
-  const cameraZ = subjectZ + radialDir.z * standOff + tangent.z * Math.max(4.5, standOff * 0.32);
-  const cameraY = computeObstacleSafeY(cameraX, cameraZ, MathUtils.clamp(subjectY + 5.2, 10, safeMaxY + 16), obstacles);
-  const position = point(cameraX, cameraY, cameraZ);
-  const target = point(
-    MathUtils.lerp(subjectX, center.x, 0.26),
-    Math.max(4.2, Math.min(subjectY, cameraY - 6.5)),
-    MathUtils.lerp(subjectZ, center.z, 0.26)
-  );
-  return { position, target };
-}
-
-function buildHeroPassShots(
-  hero: CinematicFlyoverTarget,
-  previousAnchor: Point3,
-  nextAnchor: { x: number; z: number },
-  center: SceneCenter,
-  sceneRadius: number,
-  safeMaxY: number,
-  obstacles: readonly CinematicFlyoverObstacle[],
-  turnSign: number,
-  closeEmphasis: boolean
-) {
-  const heroRadius = Math.max(3.2, hero.radius ?? Math.max(3.2, 2.8 + hero.height * 0.06));
-  const incoming = normalizeDirection2(hero.x - previousAnchor.x, hero.z - previousAnchor.z, hero.x - center.x, hero.z - center.z);
-  const outgoing = normalizeDirection2(nextAnchor.x - hero.x, nextAnchor.z - hero.z, hero.x - center.x, hero.z - center.z);
-  const travel = normalizeDirection2(incoming.x * 0.5 + outgoing.x, incoming.z * 0.5 + outgoing.z, outgoing.x, outgoing.z);
-  const side = { x: travel.z * turnSign, z: -travel.x * turnSign };
-  const centerPull = 0.12;
-  const lookX = MathUtils.lerp(hero.x, center.x, centerPull);
-  const lookZ = MathUtils.lerp(hero.z, center.z, centerPull);
-  const lookY = MathUtils.clamp(hero.height * (closeEmphasis ? 0.76 : 0.66), 5.2, hero.height + 14);
-  const standoff = MathUtils.clamp(heroRadius + hero.height * (closeEmphasis ? 0.52 : 0.4), 22, Math.max(30, sceneRadius * 0.36));
-  const lateral = MathUtils.clamp(standoff * (closeEmphasis ? 0.9 : 0.72), 10, 30);
-
-  const shotA = liftShotPosition(
-    lookX,
-    lookZ,
-    lookY,
-    hero.x - travel.x * standoff + side.x * lateral,
-    hero.z - travel.z * standoff + side.z * lateral,
-    MathUtils.clamp(hero.height * (closeEmphasis ? 0.72 : 0.6) + 12, 10, safeMaxY + 26),
-    heroRadius + 16,
-    obstacles,
-    safeMaxY
-  );
-  const targetA = point(lookX, lookY, lookZ);
-
-  const shotB = liftShotPosition(
-    lookX,
-    lookZ,
-    Math.min(hero.height + 12, lookY + 3.2),
-    hero.x + travel.x * (standoff * 0.34) - side.x * (lateral * 0.88),
-    hero.z + travel.z * (standoff * 0.34) - side.z * (lateral * 0.88),
-    MathUtils.clamp(hero.height * (closeEmphasis ? 0.82 : 0.7) + 11, 11, safeMaxY + 30),
-    heroRadius + 14,
-    obstacles,
-    safeMaxY
-  );
-  const targetB = point(
-    MathUtils.lerp(hero.x, center.x, 0.16),
-    Math.min(hero.height + 16, lookY + 5),
-    MathUtils.lerp(hero.z, center.z, 0.16)
-  );
-
-  return { shotA, targetA, shotB, targetB };
-}
-
-function buildCanyonShot(
-  obstacles: readonly CinematicFlyoverObstacle[],
-  center: SceneCenter,
-  sceneRadius: number,
-  maxY: number,
-  fromPoint: Point3,
-  primary: CinematicFlyoverTarget
-): CanyonShot {
-  const tall = [...obstacles]
-    .sort((left, right) => right.height - left.height)
-    .slice(0, Math.min(obstacles.length, 14));
-
-  const preferredAxis = normalizeDirection2(primary.x - fromPoint.x, primary.z - fromPoint.z, primary.x - center.x, primary.z - center.z);
-  let bestPair: { a: CinematicFlyoverObstacle; b: CinematicFlyoverObstacle; midpointX: number; midpointZ: number; axis: Direction2 } | null = null;
-  let bestScore = -Infinity;
-
-  for (let leftIndex = 0; leftIndex < tall.length; leftIndex += 1) {
-    for (let rightIndex = leftIndex + 1; rightIndex < tall.length; rightIndex += 1) {
-      const a = tall[leftIndex];
-      const b = tall[rightIndex];
-      const separation = distance2D(a, b);
-      const clearance = separation - (a.radius + b.radius);
-      if (clearance < 8 || separation < 16 || separation > sceneRadius * 0.62) continue;
-
-      const midpointX = (a.x + b.x) * 0.5;
-      const midpointZ = (a.z + b.z) * 0.5;
-      const corridorCenterDistance = Math.hypot(midpointX - center.x, midpointZ - center.z);
-      if (corridorCenterDistance > sceneRadius * 0.72) continue;
-
-      const pairDir = normalizeDirection2(b.x - a.x, b.z - a.z, 0, 1);
-      let axis = normalizeDirection2(preferredAxis.x * 0.7 + (midpointX - center.x) * 0.035, preferredAxis.z * 0.7 + (midpointZ - center.z) * 0.035, pairDir.z, -pairDir.x);
-      const alignment = axis.x * preferredAxis.x + axis.z * preferredAxis.z;
-      if (alignment < 0) {
-        axis = { x: -axis.x, z: -axis.z };
+function chooseAscent(routes: Shot[][], towers: Obstacle[], lead: CinematicFlyoverTarget) {
+  const eye = new Vector3(), aim = new Vector3();
+  let best = routes[0], bestCost = Infinity;
+  for (const track of routes) {
+    const turn = track[5].angle - track[0].angle;
+    let cost = 1.5 * (turn - 2) ** 2;
+    for (let time = 1; time <= 6.5; time += 0.5) {
+      evaluate(track, time, eye, aim);
+      if (time >= 3) {
+        aim.set(lead.x, lead.height * 0.79, lead.z);
+        cost += obstructions(eye, aim, towers, lead.sequence) * 3;
       }
+      for (const t of towers) {
+        if (eye.y > t.height + 5) continue;
+        if ((eye.x - t.x) ** 2 + (eye.z - t.z) ** 2 < (t.radius + 5) ** 2) cost += 2;
+      }
+    }
+    if (cost < bestCost) { best = track; bestCost = cost; }
+  }
+  return best;
+}
 
-      let nearbyTallCount = 0;
-      for (const obstacle of tall) {
-        if (Math.hypot(obstacle.x - midpointX, obstacle.z - midpointZ) <= Math.max(16, sceneRadius * 0.28)) {
-          nearbyTallCount += 1;
+// The two nearest controls contribute at least 5/6 of a cubic span. Give them
+// enough lift to clear the roof even with both neighbours at their original height.
+function clearRoofs(track: Shot[], towers: Obstacle[], first = 1) {
+  const eye = new Vector3(), aim = new Vector3();
+  const minimum = track.map(s => s.elevation);
+  for (let i = first - 1; i < track.length - 1; i++) {
+    // A spline stays inside its four controls. Discard distant blocks once per span.
+    const support = track.slice(Math.max(0, i - 1), i + 3);
+    const xs = support.map(s => s.x), zs = support.map(s => s.z);
+    const minX = Math.min(...xs), maxX = Math.max(...xs), minZ = Math.min(...zs), maxZ = Math.max(...zs);
+    const floor = Math.min(...support.map(s => s.elevation));
+    const nearby = towers.filter(t => t.height + 3 > floor &&
+      t.x + t.radius + 2.4 >= minX && t.x - t.radius - 2.4 <= maxX &&
+      t.z + t.radius + 2.4 >= minZ && t.z - t.radius - 2.4 <= maxZ);
+    if (!nearby.length) continue;
+    const steps = Math.max(8, Math.ceil(Math.hypot(track[i + 1].x - track[i].x, track[i + 1].z - track[i].z)));
+    for (let j = 0; j <= steps; j++) {
+      evaluate(track, i + j / steps, eye, aim);
+      for (const t of nearby) {
+        if (eye.y > t.height + 3) continue;
+        if ((eye.x - t.x) ** 2 + (eye.z - t.z) ** 2 > (t.radius + 2.4) ** 2) continue;
+        const lift = (t.height + 3 - eye.y) * 1.2;
+        for (let k = Math.max(first, i); k <= Math.min(track.length - 2, i + 1); k++) {
+          minimum[k] = Math.max(minimum[k], track[k].elevation + lift);
         }
       }
-
-      const score =
-        nearbyTallCount * 1.2 +
-        Math.min(a.height, b.height) * 0.028 +
-        Math.max(0, 18 - Math.abs(clearance - 14)) * 0.09 -
-        corridorCenterDistance * 0.04 +
-        alignment * 1.6;
-
-      if (score > bestScore) {
-        bestScore = score;
-        bestPair = { a, b, midpointX, midpointZ, axis };
-      }
     }
   }
-
-  const fallbackAxis = normalizeDirection2(primary.x - center.x, primary.z - center.z, preferredAxis.x, preferredAxis.z);
-  const corridorAxis = bestPair?.axis ?? fallbackAxis;
-  const midpointX = bestPair?.midpointX ?? MathUtils.lerp(center.x, primary.x, 0.22);
-  const midpointZ = bestPair?.midpointZ ?? MathUtils.lerp(center.z, primary.z, 0.22);
-  const travelLength = MathUtils.clamp(sceneRadius * 0.24, 18, 34);
-  const baseY = bestPair
-    ? MathUtils.clamp(Math.min(bestPair.a.height, bestPair.b.height) * 0.48 + 9, 10, maxY * 0.86)
-    : MathUtils.clamp(maxY * 0.42 + 8, 10, maxY * 0.78);
-
-  const startPosition = point(
-    midpointX - corridorAxis.x * travelLength,
-    computeObstacleSafeY(midpointX - corridorAxis.x * travelLength, midpointZ - corridorAxis.z * travelLength, baseY, obstacles),
-    midpointZ - corridorAxis.z * travelLength
-  );
-  const endPosition = point(
-    midpointX + corridorAxis.x * travelLength,
-    computeObstacleSafeY(midpointX + corridorAxis.x * travelLength, midpointZ + corridorAxis.z * travelLength, baseY + 2.4, obstacles),
-    midpointZ + corridorAxis.z * travelLength
-  );
-
-  let forwardStart = startPosition;
-  let forwardEnd = endPosition;
-  if (distance2D(startPosition, fromPoint) + distance2D(endPosition, primary) > distance2D(endPosition, fromPoint) + distance2D(startPosition, primary)) {
-    forwardStart = endPosition;
-    forwardEnd = startPosition;
+  for (let i = first; i < track.length - 1; i++) {
+    const s = track[i];
+    s.elevation = minimum[i];
+    s.lookY = Math.max(s.lookY, s.elevation - s.distance * 0.78);
   }
+}
 
+// A new Crypto block can arrive mid-shot. Only adjust controls that have not
+// begun contributing yet. Never move the current camera or its active spline.
+export function accountForNewTowers(plan: CinematicFlyoverPlan, seconds: number, towers: readonly FlyoverTower[]) {
+  if (towers.length <= plan.surveyed) return;
+  const first = Math.floor(seconds / plan.secondsPerSpan) + 3;
+  const incoming = towers.slice(plan.surveyed).map(asObstacle);
+  const ascent = plan.ascent;
+  let obstacles = incoming;
+  if (ascent && first <= ascent.first) {
+    const next = incoming.reduce((a, b) => b.height >= a.height ? b : a, ascent.lead);
+    if (next !== ascent.lead) {
+      // The beacon moved before its close-up. Recompose only the unplayed arc.
+      ascent.lead = next;
+      obstacles = towers.map(asObstacle);
+      const arc = landmarkArc(plan.track[ascent.first - 1], next, obstacles, ascent.frame, false,
+        plan.track[plan.track.length - 1]);
+      plan.track.splice(ascent.first, arc.length, ...arc);
+    }
+  }
+  clearRoofs(plan.track, obstacles, first);
+  plan.surveyed = towers.length;
+}
+
+export function orbitDimensions(boundsRadius: number, maxY: number, aspect = 16 / 9) {
+  const size = Math.max(18, boundsRadius), height = Math.max(8, maxY);
+  // Move closer and lower the aim with the eye. Keep room on narrow screens
+  // and when a tall first block dominates a small footprint.
+  const close = MathUtils.smoothstep(aspect, 1, 1.5) * (1 - MathUtils.smoothstep(height / size, 1, 1.8));
   return {
-    startPosition: forwardStart,
-    startTarget: point(midpointX + corridorAxis.x * 10, Math.max(4.4, baseY - 5), midpointZ + corridorAxis.z * 10),
-    endPosition: forwardEnd,
-    endTarget: point(midpointX + corridorAxis.x * 18, Math.max(4.4, baseY - 2.5), midpointZ + corridorAxis.z * 18)
+    distance: clamp((18 + size * 1.65 + height * 0.55) * (1 - 0.18 * close), 24, 170),
+    elevation: clamp((8 + height * 0.9 + size * 0.22) * (1 - 0.22 * close), 10, 72),
+    lookY: clamp((1.5 + height * 0.45) * (1 - 0.32 * close), 2, 30)
   };
 }
 
-function buildClimaxShots(
-  primary: CinematicFlyoverTarget,
-  entryPoint: Point3,
-  center: SceneCenter,
-  sceneRadius: number,
-  safeMaxY: number,
-  obstacles: readonly CinematicFlyoverObstacle[],
-  turnSign: number
-) {
-  const baseAngle = angleOf(entryPoint.x - primary.x, entryPoint.z - primary.z);
-  const heroRadius = Math.max(3.2, primary.radius ?? Math.max(3.2, 2.8 + primary.height * 0.06));
-  const orbitRadius = MathUtils.clamp(heroRadius + primary.height * 0.42, 24, Math.max(32, sceneRadius * 0.34));
-  const focusY = MathUtils.clamp(primary.height * 0.8, 8, primary.height + 14);
-  const halfOrbit = Math.PI * 0.74 * turnSign;
-  const focusX = MathUtils.lerp(primary.x, center.x, 0.14);
-  const focusZ = MathUtils.lerp(primary.z, center.z, 0.14);
-
-  const pointAt = (angle: number, radiusScale: number, heightScale: number, extraLift: number) => {
-    const radius = orbitRadius * radiusScale;
-    const x = primary.x + Math.sin(angle) * radius;
-    const z = primary.z + Math.cos(angle) * radius;
-    const yBase = MathUtils.clamp(primary.height * heightScale + extraLift, 12, safeMaxY + 34);
-    return liftShotPosition(focusX, focusZ, focusY, x, z, yBase, heroRadius + 18, obstacles, safeMaxY);
-  };
-
-  const shotA = pointAt(baseAngle, 1.12, 0.72, 12);
-  const shotB = pointAt(baseAngle + halfOrbit * 0.48, 1.04, 0.88, 18);
-  const shotC = pointAt(baseAngle + halfOrbit, 1.34, 1.0, 24);
-  const targetA = point(focusX, focusY, focusZ);
-  const targetB = point(focusX, Math.min(primary.height + 16, focusY + 4), focusZ);
-  const targetC = point(
-    MathUtils.lerp(primary.x, center.x, 0.18),
-    Math.max(5.2, Math.min(primary.height + 16, focusY + 5)),
-    MathUtils.lerp(primary.z, center.z, 0.18)
-  );
-
-  return { shotA, targetA, shotB, targetB, shotC, targetC };
+function cityRadius(buildings: Obstacle[]) {
+  return buildings.reduce((r, t) => Math.max(r, Math.hypot(t.x, t.z) + t.radius), 10);
 }
 
-function pushKeyframe(
-  keyframes: FlyoverKeyframe[],
-  deltaSeconds: number,
-  position: Point3,
-  target: Point3,
-  ease: FlyoverEase
+function landmarkArc(
+  turn: Shot, lead: CinematicFlyoverTarget, buildings: Obstacle[], frame: number, market: boolean,
+  wide: ReturnType<typeof orbitDimensions>
 ) {
-  const lastTime = keyframes.length > 0 ? keyframes[keyframes.length - 1].time : 0;
-  keyframes.push({
-    time: lastTime + Math.max(0.001, deltaSeconds),
-    position,
-    target,
-    ease
-  });
-}
-
-function buildReturnShot(
-  center: SceneCenter,
-  sceneRadius: number,
-  maxY: number,
-  fromPoint: Point3
-) {
-  const outward = normalizeDirection2(fromPoint.x - center.x, fromPoint.z - center.z, 0, 1);
-  const autoDistance = MathUtils.clamp(18 + sceneRadius * 1.5 + maxY * 0.42, 24, 170);
-  const autoElevation = MathUtils.clamp(8 + maxY * 0.92 + sceneRadius * 0.2, 10, 72);
-  const autoLookY = MathUtils.clamp(1.5 + maxY * 0.42, 2, 30);
-  return {
-    position: point(center.x + outward.x * autoDistance, autoElevation, center.z + outward.z * autoDistance),
-    target: point(center.x, autoLookY, center.z)
-  };
+  // Turn above the far district, climb beside the landmark, then release the
+  // close-up into a wide orbit. Give Market's floating ticker its own headroom.
+  const radius = cityRadius(buildings);
+  const skyline = buildings.reduce((h, t) => Math.max(h, t.height), 6);
+  const approach = Math.max(radius + 14, skyline * 1.32);
+  const home = (yaw: number) => shot(origin, yaw, wide.distance, wide.elevation, wide.lookY);
+  const close = Math.max(16, lead.height * (market ? 0.91 : 0.79), (lead.radius ?? 2) * 5) * frame;
+  const routes: Shot[][] = [];
+  for (let step = 0; step <= 12; step++) {
+    const arc = 1.36 + step * 0.1;
+    const pan = (fraction: number) => turn.angle + arc * fraction;
+    const crown = lead.height * (market ? 0.88 : 0.78);
+    routes.push([
+      turn,
+      travel(offset(turn, turn.angle, 0, -radius * 0.14), pan(0.17), turn.distance * 1.15, skyline * 0.74, skyline * 0.43),
+      shot(mix(origin, lead, 0.15), pan(0.38), approach * 0.67, skyline + 6, skyline * 0.38),
+      shot(mix(origin, lead, 0.74), pan(0.6), close * 1.46, skyline * 0.91, crown * 0.88),
+      shot(lead, pan(0.8), close, lead.height * 0.7 + 2, crown * 0.96),
+      shot(lead, pan(1), close * 0.94, lead.height * 0.94 + 3, crown),
+      shot(lead, pan(1) + 0.44, close * 1.16, lead.height * 1.17 + 5, crown),
+      shot(mix(origin, lead, 0.62), pan(1) + 0.82, approach * 1.17, skyline + 11, skyline * 0.56),
+      home(pan(1) + 1.16),
+      home(pan(1) + 1.42)
+    ]);
+  }
+  return chooseAscent(routes, buildings, lead).slice(1);
 }
 
 export function buildCinematicFlyoverPlan({
-  targets,
-  obstacles = [],
-  startPosition,
-  startTarget,
-  boundsRadius,
-  maxY,
-  reducedMotion = false,
-  sceneKind = 'crypto'
+  targets, obstacles = targets, parks = [], startPosition, startTarget, boundsRadius, maxY,
+  sceneKind = 'crypto', reducedMotion = false, aspect = 16 / 9
 }: {
   targets: readonly CinematicFlyoverTarget[];
-  obstacles?: readonly CinematicFlyoverObstacle[];
+  obstacles?: readonly FlyoverTower[];
+  parks?: readonly FlyoverPark[];
   startPosition: Vector3;
   startTarget: Vector3;
   boundsRadius: number;
   maxY: number;
-  reducedMotion?: boolean;
   sceneKind?: CinematicFlyoverSceneKind;
+  reducedMotion?: boolean;
+  aspect?: number;
 }): CinematicFlyoverPlan | null {
-  if (targets.length === 0) return null;
-
-  const safeMaxY = Math.max(8, maxY);
-  const normalizedObstacles = obstacles
-    .filter((obstacle) => Number.isFinite(obstacle.x) && Number.isFinite(obstacle.z) && Number.isFinite(obstacle.height))
-    .map(normalizeObstacle);
-  const sceneItems = normalizedObstacles.length > 0 ? normalizedObstacles : targets.map((target) => normalizeObstacle({
-    x: target.x,
-    z: target.z,
-    height: target.height,
-    radius: Math.max(3.2, target.radius ?? 2.8 + target.height * 0.06)
-  }));
-  const center = computeSceneCenter(sceneItems);
-  const sceneRadius = Math.max(18, boundsRadius, computeSceneRadius(center, sceneItems));
-  const primary = targets[0];
-  const secondaries = targets.slice(1);
-  const { outward, turnSign } = buildRevealDirection(center, primary, secondaries);
-  const side = { x: outward.z * turnSign, z: -outward.x * turnSign };
-  const autoDistance = MathUtils.clamp(18 + sceneRadius * 1.65 + safeMaxY * 0.55, 24, 170);
-  const autoElevation = MathUtils.clamp(8 + safeMaxY * 0.9 + sceneRadius * 0.22, 10, 72);
-  const currentStartDistance = Math.hypot(startPosition.x - center.x, startPosition.z - center.z);
-
-  const wideDistance = MathUtils.clamp(
-    Math.max(sceneRadius * (sceneKind === 'market' ? 1.42 : 1.28), autoDistance * 1.1, currentStartDistance * 1.08),
-    26,
-    Math.max(sceneRadius * 1.82, autoDistance * 1.22)
-  );
-  const widePosition = point(
-    center.x + outward.x * wideDistance + side.x * sceneRadius * 0.16,
-    MathUtils.clamp(Math.max(safeMaxY + sceneRadius * 0.16 + 22, autoElevation + 8), 18, safeMaxY + 54),
-    center.z + outward.z * wideDistance + side.z * sceneRadius * 0.16
-  );
-  widePosition.y = computeObstacleSafeY(widePosition.x, widePosition.z, widePosition.y, normalizedObstacles);
-
-  const revealApproach = point(
-    center.x + outward.x * (sceneRadius * 0.98) + side.x * sceneRadius * 0.12,
-    MathUtils.clamp(safeMaxY * 0.74 + 12, 14, safeMaxY + 24),
-    center.z + outward.z * (sceneRadius * 0.98) + side.z * sceneRadius * 0.12
-  );
-  revealApproach.y = computeObstacleSafeY(revealApproach.x, revealApproach.z, revealApproach.y, normalizedObstacles);
-
-  const revealTarget = point(
-    MathUtils.lerp(center.x, primary.x, sceneKind === 'market' ? 0.16 : 0.24),
-    MathUtils.clamp(Math.max(safeMaxY * 0.38, primary.height * 0.4), 4.2, primary.height + 12),
-    MathUtils.lerp(center.z, primary.z, sceneKind === 'market' ? 0.16 : 0.24)
-  );
-
-  const keyframes: FlyoverKeyframe[] = [
-    {
-      time: 0,
-      position: point(startPosition.x, startPosition.y, startPosition.z),
-      target: point(startTarget.x, Math.max(4.2, startTarget.y), startTarget.z),
-      ease: 'glide'
+  if (!targets.length) return null;
+  const lead = targets[0];
+  const activity = targets[1] ?? lead;
+  const market = sceneKind === 'market';
+  const buildings = obstacles.map(asObstacle);
+  const radius = cityRadius(buildings);
+  const skyline = buildings.reduce((h, t) => Math.max(h, t.height), Math.max(6, lead.height));
+  const dx = startPosition.x - startTarget.x, dz = startPosition.z - startTarget.z;
+  const angle = Math.atan2(dx, dz);
+  const start = shot(startTarget, angle, Math.max(0.01, Math.hypot(dx, dz)), startPosition.y, startTarget.y);
+  const wide = orbitDimensions(boundsRadius, maxY, aspect);
+  const frame = clamp(1.55 / aspect, 1, 1.48);
+  const secondsPerSpan = reducedMotion ? 4 : market ? 3.2 : 3.1;
+  let track: Shot[];
+  let ascent: CinematicFlyoverPlan['ascent'];
+  if (reducedMotion) {
+    // Stay outside the city and use only a shallow change of altitude.
+    const distance = Math.max(radius * 1.46, wide.distance * 0.82);
+    track = [
+      start, shot(mix(startTarget, origin, 0.5), angle + 0.16, lerp(start.distance, distance, 0.4),
+        lerp(start.elevation, wide.elevation, 0.5), lerp(start.lookY, wide.lookY, 0.5)),
+      shot(origin, angle + 0.38, distance, wide.elevation * 0.92, wide.lookY),
+      shot(mix(origin, lead, 0.16), angle + 0.62, distance, wide.elevation * 0.84, wide.lookY),
+      shot(origin, angle + 0.88, wide.distance, wide.elevation, wide.lookY),
+      shot(origin, angle + 1.15, wide.distance, wide.elevation, wide.lookY)
+    ];
+  } else {
+    // Establish the skyline, then drop to a low, lateral view of the outer blocks.
+    const visit = parkApproach(parks, buildings, angle, radius);
+    const sweep = visit?.sweep ?? 1.9;
+    const yaw = (t: number) => angle + sweep * t;
+    const approach = Math.max(radius + 14, skyline * 1.32);
+    const street = radius + (market ? 11 : Math.max(16, skyline * 0.66));
+    const district = mix(origin, activity, market ? 0.72 : 0.4);
+    const low = market ? clamp(skyline * 0.12, 4, 8) : clamp(skyline * 0.19, 4, 11);
+    const entry = visit?.park ?? offset(origin, yaw(1), radius * 0.92);
+    const clearance = market ? 9 : clamp(skyline * 0.48, 7, 24);
+    const { direction, shift } = crossing(entry, yaw(1), radius, buildings, clearance);
+    const lane = (along: number) => offset(origin, direction, radius * along, shift);
+    track = [
+      start,
+      shot(mix(startTarget, origin, 0.14), angle + Math.min(0.44, sweep * 0.32),
+        lerp(start.distance, wide.distance, 0.12), lerp(start.elevation, wide.elevation, 0.16),
+        lerp(start.lookY, wide.lookY, 0.16)),
+      shot(mix(origin, district, 0.55), yaw(0.46), approach * 1.28 * frame, skyline * 0.96 + 6, skyline * 0.32),
+      shot(district, yaw(0.66), approach * frame, skyline * 0.69 + 3, skyline * 0.22),
+      travel(offset(origin, yaw(0.82), street + 3), yaw(0.82), street * 0.62, low * 1.95, low * 0.65),
+      travel(offset(origin, yaw(0.93), street), yaw(0.93), street * 0.54, low, low * 0.86)
+    ];
+    if (visit) {
+      // Slow down over the grove, keeping the walkers below the tree line in frame.
+      const { park, distance } = visit;
+      track.push(
+        shot(park, yaw(1) - 0.14, distance * 1.56, low * 0.84, 1.3),
+        shot(park, yaw(1), distance, distance * 0.48, 0.62),
+        shot(park, yaw(1) + 0.12, distance * 0.66, distance * 0.4, 0.8)
+      );
     }
-  ];
-  const durationScale = 2;
-  const latePhaseScale = 2;
-  const flyoverSeconds = (reducedSeconds: number, normalSeconds: number) =>
-    (reducedMotion ? reducedSeconds : normalSeconds) * durationScale;
-  const lateFlyoverSeconds = (reducedSeconds: number, normalSeconds: number) =>
-    flyoverSeconds(reducedSeconds, normalSeconds) * latePhaseScale;
+    // Move the eye through the city centre, alternating a view down the streets
+    // with level views between the roofs. Small cities have less ground to cover.
+    const reach = clamp(radius * 0.37, 13, 30);
+    track.push(
+      travel(mix(entry, lane(0.78), 0.42), yaw(1), reach * 0.75, clearance * 0.86, 2.8),
+      travel(lane(0.68), direction - 0.08, reach, clearance * 1.2, clearance * 0.62)
+    );
+    if (radius > 30) track.push(travel(lane(0.49), direction, reach, clearance, clearance * 0.9));
+    track.push(
+      travel(lane(0.29), direction + 0.08, reach, clearance * 0.88, clearance * 0.82),
+      travel(lane(0.08), direction + 0.16, reach, clearance * 1.15, clearance * 0.48),
+      travel(lane(-0.15), direction + 0.28, reach, clearance * 1.42, clearance * 0.45),
+      travel(lane(-0.32), direction + 0.53, reach, Math.max(clearance * 1.7, skyline * 0.53), clearance)
+    );
 
-  pushKeyframe(keyframes, flyoverSeconds(1.05, 1.2), widePosition, revealTarget, 'slow');
-  pushKeyframe(keyframes, flyoverSeconds(2.55, 3.1), revealApproach, revealTarget, 'slow');
-
-  const ringCandidates = buildOuterRingCandidates(normalizedObstacles, center, sceneRadius, safeMaxY);
-  const baseRevealAngle = angleOf(outward.x, outward.z);
-  const ringAnchorA = pickRingAnchor(ringCandidates, center, sceneRadius, baseRevealAngle + turnSign * 0.4);
-  const ringAnchorB = pickRingAnchor(ringCandidates, center, sceneRadius, baseRevealAngle + turnSign * 0.92);
-  const ringShotA = buildRingShot(ringAnchorA, center, sceneRadius, safeMaxY, normalizedObstacles, turnSign);
-  const ringShotB = buildRingShot(ringAnchorB, center, sceneRadius, safeMaxY, normalizedObstacles, turnSign);
-  pushKeyframe(keyframes, flyoverSeconds(1.3, 1.5), ringShotA.position, ringShotA.target, 'glide');
-  pushKeyframe(keyframes, flyoverSeconds(1.45, 1.7), ringShotB.position, ringShotB.target, 'glide');
-
-  const routeTargets = orderTargetsForRoute(
-    secondaries.map((target, index) => ({
-      ...target,
-      importanceScore: target.height + (secondaries.length - index) * 2,
-      radialScore: clamp01(Math.hypot(target.x - center.x, target.z - center.z) / sceneRadius),
-      angleFromCenter: angleOf(target.x - center.x, target.z - center.z)
-    })),
-    ringShotB.position
-  );
-
-  let previousPoint = ringShotB.position;
-  const lateHeroStartIndex = Math.ceil(routeTargets.length * 0.5);
-  for (let index = 0; index < routeTargets.length; index += 1) {
-    const hero = routeTargets[index];
-    const nextAnchor = index < routeTargets.length - 1 ? routeTargets[index + 1] : primary;
-    const closeEmphasis = routeTargets.length <= 2 || index === 0 || hero.height >= primary.height * 0.72;
-    const sign = turnSign * (index % 2 === 0 ? 1 : -1);
-    const shots = buildHeroPassShots(hero, previousPoint, nextAnchor, center, sceneRadius, safeMaxY, normalizedObstacles, sign, closeEmphasis);
-    const heroPhaseSeconds = index >= lateHeroStartIndex ? lateFlyoverSeconds : flyoverSeconds;
-    pushKeyframe(keyframes, heroPhaseSeconds(1.15, 1.35), shots.shotA, shots.targetA, 'glide');
-    pushKeyframe(keyframes, heroPhaseSeconds(0.78, 0.92), shots.shotB, shots.targetB, closeEmphasis ? 'surge' : 'glide');
-    previousPoint = shots.shotB;
+    if (!market) ascent = { first: track.length, frame, lead: asObstacle(lead) };
+    track.push(...landmarkArc(track[track.length - 1], lead, buildings, frame, market, wide));
   }
-
-  if (routeTargets.length === 0) {
-    const primaryPreview = buildHeroPassShots(primary, ringShotB.position, primary, center, sceneRadius, safeMaxY, normalizedObstacles, turnSign, true);
-    pushKeyframe(keyframes, flyoverSeconds(1.18, 1.4), primaryPreview.shotA, primaryPreview.targetA, 'glide');
-    previousPoint = primaryPreview.shotA;
-  }
-
-  const canyon = buildCanyonShot(normalizedObstacles, center, sceneRadius, safeMaxY, previousPoint, primary);
-  pushKeyframe(keyframes, lateFlyoverSeconds(1.02, 1.2), canyon.startPosition, canyon.startTarget, 'surge');
-  pushKeyframe(keyframes, lateFlyoverSeconds(1.02, 1.15), canyon.endPosition, canyon.endTarget, 'surge');
-
-  const climax = buildClimaxShots(primary, canyon.endPosition, center, sceneRadius, safeMaxY, normalizedObstacles, turnSign);
-  pushKeyframe(keyframes, lateFlyoverSeconds(1.0, 1.18), climax.shotA, climax.targetA, 'glide');
-  pushKeyframe(keyframes, lateFlyoverSeconds(1.02, 1.2), climax.shotB, climax.targetB, 'calm');
-  pushKeyframe(keyframes, lateFlyoverSeconds(1.18, 1.4), climax.shotC, climax.targetC, 'calm');
-
-  const returnShot = buildReturnShot(center, sceneRadius, safeMaxY, climax.shotC);
-  pushKeyframe(keyframes, lateFlyoverSeconds(1.48, 1.8), returnShot.position, returnShot.target, 'slow');
-
-  return {
-    keyframes,
-    totalDuration: keyframes[keyframes.length - 1]?.time ?? 0,
-    obstacles: normalizedObstacles
-  };
-}
-
-function sampleKeyframedTrack(plan: CinematicFlyoverPlan, elapsedSeconds: number, field: 'position' | 'target', out: Vector3) {
-  const keyframes = plan.keyframes;
-  if (keyframes.length === 0) {
-    out.set(0, 0, 0);
-    return;
-  }
-
-  if (keyframes.length === 1 || elapsedSeconds <= keyframes[0].time) {
-    setVector(out, keyframes[0][field]);
-    return;
-  }
-
-  const lastIndex = keyframes.length - 1;
-  if (elapsedSeconds >= keyframes[lastIndex].time) {
-    setVector(out, keyframes[lastIndex][field]);
-    return;
-  }
-
-  let segmentIndex = 0;
-  while (segmentIndex < lastIndex - 1 && elapsedSeconds > keyframes[segmentIndex + 1].time) {
-    segmentIndex += 1;
-  }
-
-  const current = keyframes[segmentIndex];
-  const next = keyframes[segmentIndex + 1];
-  const p0 = keyframes[Math.max(0, segmentIndex - 1)][field];
-  const p1 = current[field];
-  const p2 = next[field];
-  const p3 = keyframes[Math.min(lastIndex, segmentIndex + 2)][field];
-  const duration = Math.max(0.0001, next.time - current.time);
-  const rawT = (elapsedSeconds - current.time) / duration;
-  const easedT = easeSegment(next.ease, rawT);
-
-  out.set(
-    catmullRomScalar(p0.x, p1.x, p2.x, p3.x, easedT),
-    catmullRomScalar(p0.y, p1.y, p2.y, p3.y, easedT),
-    catmullRomScalar(p0.z, p1.z, p2.z, p3.z, easedT)
-  );
-}
-
-export function sampleCinematicFlyoverPlan(
-  plan: CinematicFlyoverPlan,
-  elapsedSeconds: number,
-  outPosition: Vector3,
-  outTarget: Vector3
-) {
-  const safeElapsed = MathUtils.clamp(elapsedSeconds, 0, plan.totalDuration);
-  sampleKeyframedTrack(plan, safeElapsed, 'position', outPosition);
-  sampleKeyframedTrack(plan, safeElapsed, 'target', outTarget);
-
-  outPosition.y = computeObstacleSafeY(outPosition.x, outPosition.z, outPosition.y, plan.obstacles);
-  outTarget.y = Math.max(4.2, outTarget.y);
-  enforceDownwardPitchLimit(outPosition, outTarget);
-
-  directionScratch.copy(outTarget).sub(outPosition);
-  if (directionScratch.lengthSq() < 1e-4) {
-    targetScratch.copy(outPosition);
-    targetScratch.z -= 1;
-    outTarget.copy(targetScratch);
-  }
-
-  return {
-    complete: safeElapsed >= plan.totalDuration
-  };
+  clearRoofs(track, buildings);
+  return { track, secondsPerSpan, totalDuration: (track.length - 1) * secondsPerSpan, surveyed: obstacles.length, ascent };
 }

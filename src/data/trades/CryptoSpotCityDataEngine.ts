@@ -19,6 +19,7 @@ type DataEngineConfig = {
   windowMs?: number;
   graceMs?: number;
   logWindows?: boolean;
+  onFeedStatus?: (event: FeedStatusEvent) => void;
 };
 
 type BlockEventListener = (event: BlockEvent) => void;
@@ -52,6 +53,7 @@ export function resolveTradeFeedMode(): TradeFeedMode {
 
 export class CryptoSpotCityDataEngine {
   private readonly preset: CryptoCityPreset;
+  private readonly onFeedStatus: DataEngineConfig['onFeedStatus'];
   private readonly feedMode: TradeFeedMode;
   private readonly windowMs: number;
   private readonly graceMs: number;
@@ -83,6 +85,7 @@ export class CryptoSpotCityDataEngine {
 
   constructor(config: DataEngineConfig) {
     this.preset = config.preset;
+    this.onFeedStatus = config.onFeedStatus;
     this.feedMode = config.feedMode ?? resolveTradeFeedMode();
     this.windowMs = config.windowMs ?? 3000;
     this.graceMs = config.graceMs ?? 6000;
@@ -223,6 +226,8 @@ export class CryptoSpotCityDataEngine {
 
     if (event.channel === 'rest' || event.backfillPhase) {
       this.lastBackfillActivityAt = Date.now();
+    } else {
+      this.onFeedStatus?.(event);
     }
 
     const details = [
