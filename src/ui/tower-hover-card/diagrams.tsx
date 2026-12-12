@@ -1,3 +1,4 @@
+import { districtMotif } from '../../scene/towerFacade';
 import { buildTowerSegments } from '../../scene/towerSegments';
 import { districtPlan, type CardTower, type Lot } from './data';
 
@@ -9,6 +10,7 @@ const grid = Array.from({ length: 11 }, (_, i) => {
 /** A small architectural sketch. Compress very tall shafts so the setbacks stay legible. */
 export function TowerDrawing({ tower }: { tower: CardTower }) {
   const segments = buildTowerSegments(tower);
+  const motif = districtMotif(tower.districtId);
   const span = tower.footprintX + tower.footprintZ;
   const width = Math.max(28, Math.min(60, 76 / Math.sqrt(tower.height / span)));
   const scale = width / span;
@@ -41,6 +43,17 @@ export function TowerDrawing({ tower }: { tower: CardTower }) {
                     }).join('')} />
                 </>
               )}
+              {s.isTop && <path transform={`matrix(1 .5 -1 .5 0 ${-h})`}
+                d={`M${-w * .8} ${-d * .8}h${w * .6}v${d * .6}h${-w * .6}Z`} fill="var(--card-shade)" />}
+              {s.y - s.height / 2 < 0.0001 && (
+                <g transform={`matrix(1 -.5 0 1 0 0) scale(${d} ${Math.min(h, 8)})`} stroke="none" fill="var(--card-ink)">
+                  <rect x=".32" y="-.72" width=".36" height=".72" fill="var(--card-shade)" />
+                  <path d="M.23 -.84h.54v.12H.23z M.46 -.64h.08V0H.46z" />
+                  {motif === 0 && <path d="M.20 -.84h.06V0H.2zM.74 -.84H.8V0H.74z" />}
+                  {motif === 1 && <path d="M.23 -1h.54v.08H.23z" />}
+                </g>
+              )}
+              {motif === 2 && h > 6 && <path d={`M0 ${-h + 3}l${d} ${-d / 2}`} strokeWidth="2" />}
             </g>
           );
         })}

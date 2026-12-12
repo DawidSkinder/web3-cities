@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Matrix4, Object3D, PerspectiveCamera, ShaderLib, Vector3 } from 'three';
+import { ConeGeometry, Matrix4, Object3D, PerspectiveCamera, ShaderLib, Vector3 } from 'three';
 import { loadTypescript } from './load-typescript.mjs';
 
 const { buildTowerSegments, towerBands } = loadTypescript('src/scene/towerSegments.ts');
@@ -49,7 +49,7 @@ test('both variants of every tower fit the original lot and end at the data heig
 test('the installed standard shader has the injection points for the instanced facade', () => {
   const shader = { ...ShaderLib.standard };
   addTowerFacade(shader);
-  assert.match(shader.vertexShader, /attribute vec3 facade;/);
+  assert.match(shader.vertexShader, /attribute vec4 facade;/);
   assert.match(shader.vertexShader, /vPanelUV = uv;/);
   assert.match(shader.fragmentShader, /vec3 facadeColor\(/);
   assert.match(shader.fragmentShader, /outgoingLight = facadeColor\(outgoingLight\);/);
@@ -167,8 +167,9 @@ test('one instanced flock bends paired wings independently of the body and tail'
   try {
     assert.equal(mesh.isInstancedMesh, true);
     assert.equal(mesh.count, 0);
-    const shader = { vertexShader: ShaderLib.basic.vertexShader };
+    const shader = { vertexShader: ShaderLib.basic.vertexShader, fragmentShader: ShaderLib.basic.fragmentShader };
     mesh.material.onBeforeCompile(shader);
+    assert.match(shader.fragmentShader, /gl_FrontFacing/);
     assert.match(shader.vertexShader, /transformed.y \+= bend.y/);
     const { position, wingSpan, wingStroke } = mesh.geometry.attributes;
     assert.equal(wingSpan.count, position.count);
@@ -201,4 +202,93 @@ test('one instanced flock bends paired wings independently of the body and tail'
   } finally {
     flock.dispose();
   }
+});
+
+test('badges respect priority, real radii, occupied corners and reopening clearance at both budgets', () => {
+  const { arrangeDiscs } = loadTypescript('src/scene/discLayout.ts');
+  for (const limit of [10, 50]) {
+    const labels = Array.from({ length: limit }, (_, i) =>
+      ({ x: 100 + 50 * i, y: 120, order: i, radius: 16, blocked: false }));
+    const first = labels[0], second = labels[1];
+    first.radius = 34;
+    const panel = { left: 188, top: 0, right: 212, bottom: 112 };
+    const solve = () => arrangeDiscs([...labels].reverse(), [panel]);
+    solve();
+    assert.deepEqual(labels.slice(0, 4).map(l => l.blocked), [false, true, true, false]);
+    second.x = 155;
+    solve();
+    assert.ok(second.blocked);
+    second.x = 160;
+    solve();
+    assert.ok(!second.blocked);
+    second.order = -3;
+    second.x = 142;
+    solve();
+    assert.ok(!second.blocked && first.blocked);
+    first.x = 56;
+    solve();
+    assert.ok(!first.blocked);
+  }
+});
+
+test('projected detail responds to perspective and a split roof stays attached throughout its rise', () => {
+  const { setTowerRoof, projectedDetail, facadeStyle, districtMotif } = loadTypescript('src/scene/towerFacade.ts');
+  const camera = new PerspectiveCamera(50, 16 / 9, 0.1, 1000);
+  const position = new Vector3(3, 0.002, 5);
+  const top = { y: 12, height: 4, ox: -0.75, oz: 0.42 };
+  const roof = new Vector3();
+  for (let i = 0; i < 4; i++) {
+    const angle = i * Math.PI / 2;
+    camera.position.set(45 * Math.sin(angle), 23, 45 * Math.cos(angle));
+    camera.lookAt(position);
+    camera.updateMatrixWorld();
+    assert.ok(projectedDetail(camera, 720, position, 0.2) < projectedDetail(camera, 720, position, 2));
+    assert.equal(projectedDetail(camera, 720, position, 8), 1);
+    for (const rise of [0.01, 0.4, 1.04, 1]) {
+      setTowerRoof(roof, position, top, rise);
+      const expected = new Vector3(-0.75, 14 * rise, 0.42).add(position);
+      assert.ok(roof.clone().project(camera).distanceTo(expected.project(camera)) < 1e-8);
+    }
+  }
+  const styles = new Set();
+  for (const mode of ['top200', 'btc', 'eth', 'sol', 'bnb', 'xrp', 'lunc']) {
+    for (const district of [0, 1, 2]) {
+      const wall = facadeStyle(mode, district, top);
+      const lobby = facadeStyle(mode, district, { y: 2, height: 4 });
+      assert.equal(lobby - wall, 32);
+      assert.equal(Math.floor(wall / 8), districtMotif(district));
+      styles.add(wall);
+      styles.add(lobby);
+    }
+  }
+  assert.equal(styles.size, 42);
+});
+
+test('street thresholds trim only the endpoints and leave traffic and crossing positions alone', () => {
+  const { streetSurfaces, addStreetEdges } = loadTypescript('src/scene/streets.ts');
+  const towers = [{ sequence: 2, x: 0, z: 0, footprintX: 2, footprintZ: 2 },
+    { sequence: 1, x: 0, z: 10, footprintX: 2, footprintZ: 4 }];
+  const street = Object.freeze({ aSequence: 1, bSequence: 2, length: 10, yaw: 0, midX: 0, midZ: 5 });
+  const result = streetSurfaces(towers, [street])[0];
+  assert.ok(Math.abs(result.midZ - 4.5) < 1e-8);
+  assert.ok(Math.abs(result.length - 7.16) < 1e-8);
+  assert.equal(result.midX, street.midX);
+  assert.deepEqual(streetSurfaces([], [street]), [street]);
+  const shader = { ...ShaderLib.basic };
+  addStreetEdges(shader);
+  assert.match(shader.vertexShader, /vStreet = vec3/);
+  assert.match(shader.fragmentShader, /distanceToWall/);
+});
+
+test('tree tips pick up light within the original canopy budget and the grove fades out at its edge', () => {
+  const { buildCanopy, buildGroveFloor } = loadTypescript('src/scene/terrain.ts');
+  const { position, color } = buildCanopy().attributes;
+  assert.equal(position.count, new ConeGeometry(1, 1, 7).index.count);
+  assert.equal(position.count, color.count);
+  const tips = [], roots = [];
+  for (let i = 0; i < position.count; i++) (position.getY(i) > 0 ? tips : roots).push(color.getX(i));
+  assert.ok(Math.max(...tips) > Math.max(...roots));
+  assert.ok(Math.max(...tips) > Math.min(...tips));
+  const floor = buildGroveFloor();
+  assert.ok(floor.attributes.color.array.slice(3).every(n => n === 0));
 });

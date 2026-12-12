@@ -13,6 +13,8 @@ function birdGeometry() {
   const positions: number[] = [], colors: number[] = [], spans: number[] = [];
   const color = new Color();
   function face(a: Point, b: Point, c: Point, tint: number, wing = false) {
+    // Keep both mirrored wings facing upwards, including the individual primaries.
+    if (wing && (b[2] - a[2]) * (c[0] - a[0]) < (b[0] - a[0]) * (c[2] - a[2])) [b, c] = [c, b];
     color.setHex(tint);
     for (const point of [a, b, c]) {
       positions.push(...point);
@@ -84,9 +86,15 @@ export function createBirdFlock(capacity: number) {
   geometry.setAttribute('wingStroke', stroke);
   const material = new MeshBasicMaterial({ vertexColors: true, side: DoubleSide, toneMapped: false });
   material.onBeforeCompile = shader => {
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vWing;')
+      .replace('#include <opaque_fragment>', `
+        outgoingLight *= mix(1., gl_FrontFacing ? 0.72 : 1.42, vWing);
+        #include <opaque_fragment>`);
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 wingSpan;\nattribute vec4 wingStroke;')
+      .replace('#include <common>', '#include <common>\nattribute vec2 wingSpan;\nattribute vec4 wingStroke; varying float vWing;')
       .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vWing = smoothstep(0., 0.08, wingSpan.x);
         vec2 bend = wingSpan.x * wingStroke.xy + wingSpan.y * wingStroke.zw;
         transformed.x += sign(position.x) * bend.x;
         transformed.y += bend.y;`);

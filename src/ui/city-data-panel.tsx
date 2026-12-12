@@ -10,7 +10,7 @@ const grid = Array.from({ length: 11 }, (_, i) =>
 const lots = [[64, 52, 5], [44, 60, 2], [84, 60, 3], [24, 68, 6], [64, 68, 0],
   [104, 68, 7], [44, 76, 4], [84, 76, 1], [64, 84, 8]];
 
-function Skyline({ values }: { values: number[] }) {
+function Skyline({ values, highlight }: { values: number[]; highlight: number }) {
   const peak = Math.max(1, ...values);
   return (
     <svg className="city-data__skyline" viewBox="0 0 128 92" fill="none" aria-hidden="true">
@@ -22,10 +22,10 @@ function Skyline({ values }: { values: number[] }) {
         const w = i === 0 ? 12 : 8;
         const d = w / 2;
         return (
-          <g key={i} transform={`translate(${x} ${y})`} stroke={i === 0 ? 'var(--ui-text-primary)' : 'var(--data-light)'} strokeLinejoin="round">
+          <g key={i} transform={`translate(${x} ${y})`} opacity={highlight < 0 || i === highlight ? 1 : 0.46} stroke={i === highlight || i === 0 ? 'var(--ui-text-primary)' : 'var(--data-light)'} strokeLinejoin="round">
             <path d={`M0 0l${-w} ${-d}v${-h}l${w} ${d}Z`} fill="var(--data-face)" />
             <path d={`M0 0l${w} ${-d}v${-h}l${-w} ${d}Z`} fill="var(--data-shade)" />
-            <path d={`M0 ${-h}l${-w} ${-d}l${w} ${-d}l${w} ${d}Z`} fill={i === 0 ? 'var(--ui-text-primary)' : 'var(--data-light)'} />
+            <path d={`M0 ${-h}l${-w} ${-d}l${w} ${-d}l${w} ${d}Z`} fill={i === highlight || i === 0 ? 'var(--ui-text-primary)' : 'var(--data-light)'} />
             <path strokeDasharray="2 2" opacity=".8" d={Array.from({ length: Math.floor((h - 1) / 5) },
               (_, row) => `M${-w} ${-d - (row + 1) * 5}l${w} ${d}l${w} ${-d}`).join('')} />
           </g>
@@ -71,7 +71,7 @@ function Direction({ trend }: { trend: 'Up' | 'Down' | 'Flat' }) {
   );
 }
 
-export const CityDataPanel = memo(function CityDataPanel({ panel }: { panel: UiMetricPanel }) {
+export const CityDataPanel = memo(function CityDataPanel({ panel, hoveredId }: { panel: UiMetricPanel; hoveredId?: string | number }) {
   const crypto = panel.kind === 'crypto' ? panel : null;
   const market = panel.kind === 'market' ? panel.market : null;
   const accent = crypto ? { '--data-accent': crypto.accent } as CSSProperties : undefined;
@@ -94,10 +94,10 @@ export const CityDataPanel = memo(function CityDataPanel({ panel }: { panel: UiM
                 <span style={{ flexGrow: market.positive }} />
                 <span style={{ flexGrow: market.negative }} />
               </div>
-            </> : <strong>Loading live data…</strong>}
+            </> : <strong>Loading…</strong>}
           </div>
         )}
-        <Skyline values={panel.skyline} />
+        <Skyline values={panel.skyline} highlight={hoveredId == null ? -1 : panel.skylineIds.indexOf(hoveredId)} />
       </header>
       {(crypto || market) && (
         <dl className="city-data__record">
@@ -115,7 +115,7 @@ export const CityDataPanel = memo(function CityDataPanel({ panel }: { panel: UiM
           <dl>
             <dt>Flow trend</dt>
             <dd className="city-data__trend">
-              <Direction trend={crypto.trend} />
+              {(crypto.trend === 'Up' || crypto.trend === 'Down' || crypto.trend === 'Flat') && <Direction trend={crypto.trend} />}
               {crypto.trend} {crypto.change}
             </dd>
           </dl>

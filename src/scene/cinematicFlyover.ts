@@ -266,12 +266,15 @@ export function accountForNewTowers(plan: CinematicFlyoverPlan, seconds: number,
   plan.surveyed = towers.length;
 }
 
-export function orbitDimensions(boundsRadius: number, maxY: number) {
+export function orbitDimensions(boundsRadius: number, maxY: number, aspect = 16 / 9) {
   const size = Math.max(18, boundsRadius), height = Math.max(8, maxY);
+  // Move closer and lower the aim with the eye. Keep room on narrow screens
+  // and when a tall first block dominates a small footprint.
+  const close = MathUtils.smoothstep(aspect, 1, 1.5) * (1 - MathUtils.smoothstep(height / size, 1, 1.8));
   return {
-    distance: clamp(18 + size * 1.65 + height * 0.55, 24, 170),
-    elevation: clamp(8 + height * 0.9 + size * 0.22, 10, 72),
-    lookY: clamp(1.5 + height * 0.45, 2, 30)
+    distance: clamp((18 + size * 1.65 + height * 0.55) * (1 - 0.18 * close), 24, 170),
+    elevation: clamp((8 + height * 0.9 + size * 0.22) * (1 - 0.22 * close), 10, 72),
+    lookY: clamp((1.5 + height * 0.45) * (1 - 0.32 * close), 2, 30)
   };
 }
 
@@ -336,7 +339,7 @@ export function buildCinematicFlyoverPlan({
   const dx = startPosition.x - startTarget.x, dz = startPosition.z - startTarget.z;
   const angle = Math.atan2(dx, dz);
   const start = shot(startTarget, angle, Math.max(0.01, Math.hypot(dx, dz)), startPosition.y, startTarget.y);
-  const wide = orbitDimensions(boundsRadius, maxY);
+  const wide = orbitDimensions(boundsRadius, maxY, aspect);
   const frame = clamp(1.55 / aspect, 1, 1.48);
   const secondsPerSpan = reducedMotion ? 4 : market ? 3.2 : 3.1;
   let track: Shot[];

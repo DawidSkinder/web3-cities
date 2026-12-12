@@ -13,7 +13,11 @@ const lightHair = new Color('#806753');
 const boxesPerWalk = 2 * 7;
 
 function makeWalk(park: Park, trees: Tree[]) {
-  return { ...createParkWalk(park, trees), accent: new Color(park.edgeColor) };
+  const tint = new Color(park.edgeColor);
+  const contrast = 0.26 + 0.12 * Math.sin(park.seed);
+  return { ...createParkWalk(park, trees), coats: [
+    tint.clone().lerp(coat, contrast).multiplyScalar(0.76), coat.clone().lerp(tint, contrast)
+  ] };
 }
 
 export function ParkWalks({ parks, trees, focusMode }: { parks: Park[]; trees: Tree[]; focusMode: boolean }) {
@@ -50,7 +54,7 @@ export function ParkWalks({ parks, trees, focusMode }: { parks: Park[]; trees: T
       batch.setMatrixAt(count, part);
       batch.setColorAt(count++, color);
     }
-    for (const { park, accent, walkers, advance } of walks.current.values()) {
+    for (const { park, coats, walkers, advance } of walks.current.values()) {
       const age = resolveClockNowForEmittedAt(park.emittedAt, perf, wall) - park.emittedAt;
       if (age <= 0) continue;
       if (!quality.reducedMotion) advance(Math.min(delta, 0.1));
@@ -59,7 +63,7 @@ export function ParkWalks({ parks, trees, focusMode }: { parks: Park[]; trees: T
       for (let i = 0; i < walkers.length; i++) {
         const { x, z, yaw, swing } = walkers[i];
         pose.makeRotationY(yaw).setPosition(x, TREE_BASE_Y, z).scale(scale.set(1, rise, 1));
-        const jacket = i ? coat : accent;
+        const jacket = coats[i % coats.length];
         box(0, 0.134, 0.002, 0.025, 0.027, 0.025, face);
         box(0, 0.147, -0.002, 0.029, 0.013, 0.03, i ? hair : lightHair);
         box(0, 0.094, 0, 0.038, 0.053, 0.029, jacket);

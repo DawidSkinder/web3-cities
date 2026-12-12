@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import type { CryptoCityPreset } from '../data/cryptoCity/presets';
-import { clearBlockEventStore, publishBlockEvent } from '../data/trades/blockEventStore';
+import { clearBlockEventStore, publishBlockEvent, publishFeedStatus } from '../data/trades/blockEventStore';
 import type { CryptoSpotCityDataEngine } from '../data/trades/CryptoSpotCityDataEngine';
 
 export function useCryptoSpotCityDataEngine(options: { enabled: boolean; preset: CryptoCityPreset }) {
@@ -24,6 +24,7 @@ export function useCryptoSpotCityDataEngine(options: { enabled: boolean; preset:
         preset,
         windowMs: preset.engine.windowMs,
         graceMs: preset.engine.graceMs,
+        onFeedStatus: publishFeedStatus,
         logWindows: import.meta.env.DEV
       });
 

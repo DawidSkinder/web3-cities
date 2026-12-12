@@ -158,7 +158,8 @@ export function CityCamera({
     }
   };
 
-  const orbit = useMemo(() => orbitDimensions(bounds.radius, bounds.maxY), [bounds.radius, bounds.maxY]);
+  const aspect = size.width / size.height;
+  const orbit = useMemo(() => orbitDimensions(bounds.radius, bounds.maxY, aspect), [bounds.radius, bounds.maxY, aspect]);
 
   useLayoutEffect(() => {
     if (initializedRef.current) return;
@@ -366,7 +367,7 @@ export function CityCamera({
       maxY: bounds.maxY,
       reducedMotion: RUNTIME_QUALITY_CONFIG.reducedMotion,
       sceneKind,
-      aspect: size.width / size.height
+      aspect
     });
 
     if (!plan) return;
@@ -375,7 +376,7 @@ export function CityCamera({
     flyoverElapsedRef.current = 0;
     modeRef.current = 'flyover';
     flyoverActiveChangeRef.current?.(true);
-  }, [bounds.maxY, bounds.radius, camera, flyoverObstacles, flyoverParks, flyoverSignal, flyoverTargets, sceneKind, size.width, size.height]);
+  }, [aspect, bounds.maxY, bounds.radius, camera, flyoverObstacles, flyoverParks, flyoverSignal, flyoverTargets, sceneKind]);
 
   useEffect(() => {
     const cancelDelta = Math.max(0, cancelFlyoverSignal - lastCancelFlyoverSignalRef.current);

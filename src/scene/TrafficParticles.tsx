@@ -1,7 +1,7 @@
 import { distanceVisibilityCurve, resolveClockNowForEmittedAt } from './sceneMetrics';
 import { useFrame } from '@react-three/fiber';
 import { useEffect, useMemo, useRef } from 'react';
-import { AdditiveBlending, DoubleSide, MathUtils, Matrix4, Vector3, type InstancedMesh, type MeshBasicMaterial } from 'three';
+import { AdditiveBlending, DynamicDrawUsage, InstancedBufferAttribute, DoubleSide, MathUtils, Matrix4, Vector3, type InstancedMesh, type MeshBasicMaterial } from 'three';
 import { type FrameValue, readFrameValue } from './frameValue';
 import { buildVehicle, positionVehicle, type Vehicle } from './vehicles';
 import { RUNTIME_QUALITY_CONFIG } from './runtimeQuality';
@@ -10,6 +10,16 @@ const MAX_TRAFFIC_INSTANCES = 4096;
 const TRAFFIC_BIRTH_FADE_MS = 220;
 
 type Fleet = InstancedMesh<ReturnType<typeof buildVehicle>, MeshBasicMaterial>;
+
+function addPaint(shader: { vertexShader: string }) {
+  shader.vertexShader = shader.vertexShader
+    .replace('#include <common>', '#include <common>\nattribute float paint;')
+    .replace('#include <color_vertex>', `#include <color_vertex>
+      // Body panels and glass have separate vertices from the lamps.
+      if (position.y >= 0.93) {
+        vColor.rgb *= color.r < 0.25 ? 0.52 + paint * 0.8 : 0.52 + paint * 0.54;
+      }`);
+}
 
 function uploadFleet(mesh: Fleet, count: number) {
   mesh.count = count;
@@ -31,10 +41,13 @@ export function TrafficParticles({
   const far = useRef<Fleet>(null);
   const lights = useRef<Fleet>(null);
   const focus = useRef(0);
-  const vehicles = useMemo(() => ({
-    near: buildVehicle('near'), far: buildVehicle('far'), lights: buildVehicle('lights'),
-    matrix: new Matrix4(), scale: new Vector3()
-  }), []);
+  const vehicles = useMemo(() => {
+    const near = buildVehicle('near');
+    const paint = new InstancedBufferAttribute(new Float32Array(MAX_TRAFFIC_INSTANCES), 1).setUsage(DynamicDrawUsage);
+    near.setAttribute('paint', paint);
+    return { near, paint, far: buildVehicle('far'), lights: buildVehicle('lights'),
+      matrix: new Matrix4(), scale: new Vector3() };
+  }, []);
   useEffect(() => () => {
     vehicles.near.dispose();
     vehicles.far.dispose();
@@ -53,6 +66,7 @@ export function TrafficParticles({
     const { matrix, scale } = vehicles;
     const count = alpha > 0.01 ? Math.min(particles.length, MAX_TRAFFIC_INSTANCES) : 0;
     const detailRadius = size.height * 0.032 * RUNTIME_QUALITY_CONFIG.detailDensityScale;
+    let paintChanged = false;
     let nearCount = 0, farCount = 0;
     for (let i = 0; i < count; i++) {
       const p = particles[i];
@@ -65,6 +79,11 @@ export function TrafficParticles({
       const z = matrix.elements[14] - camera.position.z;
       const distanceSq = x * x + z * z + camera.position.y ** 2;
       if (distanceSq < detailRadius ** 2) {
+        const tint = Math.fround(p.phase % 1);
+        if (vehicles.paint.array[nearCount] !== tint) {
+          vehicles.paint.setX(nearCount, tint);
+          paintChanged = true;
+        }
         close.setMatrixAt(nearCount++, matrix);
       } else {
         // Keep a moving flash visible once the roof becomes smaller than a pixel.
@@ -75,6 +94,7 @@ export function TrafficParticles({
       }
       beam.setMatrixAt(nearCount + farCount - 1, matrix);
     }
+    if (paintChanged) vehicles.paint.needsUpdate = true;
     uploadFleet(close, nearCount);
     uploadFleet(beam, nearCount + farCount);
     uploadFleet(distant, farCount);
@@ -86,7 +106,7 @@ export function TrafficParticles({
   return (
     <group>
       <instancedMesh ref={near} args={[vehicles.near, undefined, MAX_TRAFFIC_INSTANCES]} renderOrder={5.2} frustumCulled={false}>
-        <meshBasicMaterial vertexColors toneMapped={false} side={DoubleSide} />
+        <meshBasicMaterial vertexColors toneMapped={false} side={DoubleSide} onBeforeCompile={addPaint} />
       </instancedMesh>
       <instancedMesh ref={far} args={[vehicles.far, undefined, MAX_TRAFFIC_INSTANCES]} renderOrder={5.2} frustumCulled={false}>
         <meshBasicMaterial vertexColors toneMapped={false} side={DoubleSide} />

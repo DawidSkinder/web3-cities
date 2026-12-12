@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Vector3 } from 'three';
+import { PerspectiveCamera, Vector3 } from 'three';
 import { loadTypescript } from './load-typescript.mjs';
 
 const {
@@ -33,6 +33,36 @@ function sample(plan, t) {
   const { complete } = sampleCinematicFlyoverPlan(plan, t, eye, aim);
   return { eye, aim, direction: aim.clone().sub(eye), complete };
 }
+
+test('automatic orbit frames the skyline and foreground streets on a wide screen', () => {
+  // Representative 100-tower layout at the reference viewport ratio.
+  const aspect = 1.58;
+  const { distance, elevation, lookY } = orbitDimensions(52, 42, aspect);
+  const camera = new PerspectiveCamera(50, aspect);
+  camera.position.set(0, elevation, distance);
+  camera.lookAt(0, lookY, 0);
+  camera.updateMatrixWorld();
+  const screenY = (y, z) => (1 - new Vector3(0, y, z).project(camera).y) / 2;
+  const width = new Vector3(45, 18, 0).project(camera).x; // Symmetric extent from -45 to +45.
+  const roof = screenY(40, -40), street = screenY(0, 45);
+  assert.ok(width > 0.54 && width < 0.63);
+  assert.ok(roof > 0.19 && roof < 0.27);
+  assert.ok(street > 0.86 && street < 0.94);
+});
+
+test('narrow screens and tall early towers retain room and flyovers return to the same orbit', () => {
+  const aspect = 390 / 844;
+  const portrait = orbitDimensions(48, 41, aspect);
+  assert.ok(portrait.distance > wide.distance && portrait.elevation > wide.elevation);
+  assert.deepEqual(orbitDimensions(18, 42, aspect), orbitDimensions(18, 42, 1.58));
+  for (const kind of ['market', 'crypto']) {
+    const plan = flight(kind, 0, { aspect });
+    const { eye, aim } = sample(plan, plan.totalDuration);
+    assert.ok(Math.abs(Math.hypot(eye.x, eye.z) - portrait.distance) < 1e-8);
+    assert.ok(Math.abs(eye.y - portrait.elevation) < 1e-8);
+    assert.ok(Math.abs(aim.y - portrait.lookY) < 1e-8);
+  }
+});
 
 test('Market and Crypto choose their own skyline leader and distinct activity landmark', () => {
   const picks = (mode) => Array.from(pickCinematicFlyoverTargets(towers, { mode }), t => t.sequence);

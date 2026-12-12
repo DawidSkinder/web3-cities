@@ -12,25 +12,8 @@ const MOBILE_ZOOM_OUT_LABEL = 'Zoom out camera';
 const MOBILE_ZOOM_IN_LABEL = 'Zoom in camera';
 const MOBILE_NOTICE_STORAGE_KEY = 'web3-cities:mobile-notice-dismissed:v1';
 
-const MODE_COPY: Record<
-  CityMode,
-  {
-    title: string;
-    description: string;
-  }
-> = {
-  btc: CRYPTO_CITY_PRESETS.btc,
-  eth: CRYPTO_CITY_PRESETS.eth,
-  sol: CRYPTO_CITY_PRESETS.sol,
-  bnb: CRYPTO_CITY_PRESETS.bnb,
-  xrp: CRYPTO_CITY_PRESETS.xrp,
-  lunc: CRYPTO_CITY_PRESETS.lunc,
-  top200: {
-    title: 'Market City',
-    description:
-      'A live skyline of the top traded coins, where each building tracks market performance, momentum, and relative scale across the broader crypto landscape.'
-  }
-};
+const marketDescription = 'Taller towers highlight stronger gains. The most traded assets cluster near the centre.';
+const cryptoDescription = 'Each tower represents three seconds of trading. The beam marks the tallest tower.';
 
 const MOUSE_CONTROLS = [
   ['Left mouse drag', 'Orbit manually and enter user-control mode'],
@@ -156,6 +139,7 @@ export function Web3CitiesUi({
   mode,
   onModeChange,
   metricPanel,
+  hoveredId,
   onCinematicFlyover,
   onExitCinematicFlyover,
   cinematicFlyoverEnabled = true,
@@ -167,6 +151,7 @@ export function Web3CitiesUi({
   mode: CityMode;
   onModeChange?: (nextMode: CityMode) => void;
   metricPanel: UiMetricPanel;
+  hoveredId?: number | string;
   onCinematicFlyover?: () => void;
   onExitCinematicFlyover?: () => void;
   cinematicFlyoverEnabled?: boolean;
@@ -185,7 +170,9 @@ export function Web3CitiesUi({
   const [mobileNoticeVisible, setMobileNoticeVisible] = useState(false);
   const controlsRef = useRef<HTMLDivElement | null>(null);
   const hasShownMobileNoticeRef = useRef(false);
-  const modeCopy = MODE_COPY[mode];
+  const market = mode === 'top200';
+  const world = market ? 'Market City' : CRYPTO_CITY_PRESETS[mode].title;
+  const flightLabel = cinematicFlyoverEnabled ? 'Cinematic Flyover' : market ? 'Loading city…' : 'City forming…';
 
   useEffect(() => {
     setHoverPopover(null);
@@ -273,7 +260,6 @@ export function Web3CitiesUi({
   return (
     <div
       className={`web3-ui ${isMobile ? 'is-mobile' : 'is-desktop'}${isDesktopSafari ? ' is-desktop-safari' : ''}${cinematicFlyoverActive ? ' is-flying' : ''}`}
-      aria-live="polite"
     >
       {cinematicFlyoverActive && (
         <div className="web3-ui__flight" role="group" aria-label="Cinematic flyover">
@@ -287,7 +273,7 @@ export function Web3CitiesUi({
           </button>
         </div>
       )}
-      <section className="web3-ui__corner web3-ui__corner--top-left">
+      <section className={`web3-ui__corner web3-ui__corner--top-left${brandInfoOpen ? ' is-open' : ''}`}>
         <div className="web3-ui__panel web3-ui__panel--brand">
           <div className="web3-ui__brand-header">
             <img className="web3-ui__logo" src={web3CitiesLogoUrl} alt="Web3 Cities" />
@@ -311,7 +297,7 @@ export function Web3CitiesUi({
               <div className="web3-ui__brand-info-content">
                 <h1 className="web3-ui__headline">Designing clarity for complex Web3 systems.</h1>
                 <p className="web3-ui__body">
-                  Web3 Cities transforms live crypto data into interactive worlds - showing how brand, product thinking, and
+                  Web3 Cities transforms crypto data into interactive worlds - showing how brand, product thinking, and
                   UX can make complex systems feel legible, alive, and worth exploring.
                 </p>
                 <p className="web3-ui__body web3-ui__credit">
@@ -336,11 +322,27 @@ export function Web3CitiesUi({
       </section>
 
       <section className="web3-ui__corner web3-ui__corner--bottom-left">
+        {isMobile && mobileNoticeVisible ? (
+          <div className="web3-ui__mobile-notice-wrap" role="dialog" aria-modal="false" aria-label="Mobile viewing notice">
+            <div className="web3-ui__panel web3-ui__panel--mobile-notice">
+              <p className="web3-ui__body web3-ui__body--mobile-notice">
+                For the full experience, including flyovers, visit on desktop.
+              </p>
+              <button
+                type="button"
+                className="web3-ui__help-trigger web3-ui__mobile-notice-button"
+                onClick={handleDismissMobileNotice}
+              >
+                Continue
+              </button>
+            </div>
+          </div>
+        ) : null}
         <div className="web3-ui__panel web3-ui__panel--mode">
-          <p className="web3-ui__eyebrow">Current world</p>
-          <h2 className="web3-ui__section-title">{modeCopy.title}</h2>
-          <p className="web3-ui__body web3-ui__body--compact">{modeCopy.description}</p>
+          <h2 className="web3-ui__section-title" aria-live="polite">{world}</h2>
+          <p className="web3-ui__body web3-ui__body--compact">{market ? marketDescription : cryptoDescription}</p>
 
+          {isMobile && <p className="web3-ui__source">{metricPanel.microcopy}</p>}
           <div ref={controlsRef} className="web3-ui__controls" aria-label="Controls help">
             {isMobile ? (
               <>
@@ -375,12 +377,12 @@ export function Web3CitiesUi({
                   type="button"
                   title={cinematicFlyoverEnabled ? 'Cinematic flyover' : 'Cinematic flyover unavailable'}
                   className="web3-ui__help-trigger"
-                  aria-label="Start cinematic flyover"
+                  aria-label={cinematicFlyoverEnabled ? 'Start cinematic flyover' : 'Cinematic flyover · ' + flightLabel}
                   disabled={!cinematicFlyoverEnabled}
                   onClick={onCinematicFlyover}
                 >
                   <FlyoverIcon />
-                  <span>Cinematic Flyover</span>
+                  <span>{flightLabel}</span>
                 </button>
 
                 <div
@@ -429,25 +431,8 @@ export function Web3CitiesUi({
       </section>
 
       <section className="web3-ui__corner web3-ui__corner--bottom-right">
-        {!isMobile && <CityDataPanel panel={metricPanel} />}
+        {!isMobile && <CityDataPanel panel={metricPanel} hoveredId={hoveredId} />}
       </section>
-
-      {isMobile && mobileNoticeVisible ? (
-        <div className="web3-ui__mobile-notice-wrap" role="dialog" aria-modal="false" aria-label="Mobile viewing notice">
-          <div className="web3-ui__panel web3-ui__panel--mobile-notice">
-            <p className="web3-ui__body web3-ui__body--mobile-notice">
-              This experience was designed for desktop viewing. It may not function optimally on mobile devices.
-            </p>
-            <button
-              type="button"
-              className="web3-ui__help-trigger web3-ui__mobile-notice-button"
-              onClick={handleDismissMobileNotice}
-            >
-              Continue
-            </button>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 }

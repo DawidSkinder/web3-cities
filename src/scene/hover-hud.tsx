@@ -1,6 +1,7 @@
 import { useFrame } from '@react-three/fiber';
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { MathUtils, Vector3 } from 'three';
+import type { TowerRoof } from './TowerMarkers';
 import type { createFrameStore } from './frameStore';
 import { placeTowerCard } from '../ui/tower-hover-card/placement';
 
@@ -17,22 +18,23 @@ export const HOVER_HUD_HIDDEN: HoverHudSnapshot = {
 
 const projected = new Vector3();
 
-export function HoverProjectionTracker({ tower, onHudUpdate }: {
-  tower: { sequence: number; x: number; z: number; height: number } | null;
+export function HoverProjectionTracker({ roof, onHudUpdate }: {
+  roof: TowerRoof | null;
   onHudUpdate?: (snapshot: HoverHudSnapshot) => void;
 }) {
   const previous = useRef(HOVER_HUD_HIDDEN);
-  const sequence = tower?.sequence;
+  const sequence = roof?.sequence;
   useLayoutEffect(() => () => {
     previous.current = HOVER_HUD_HIDDEN;
     onHudUpdate?.(HOVER_HUD_HIDDEN);
   }, [sequence, onHudUpdate]);
 
   useFrame(({ camera, size }) => {
-    if (!tower || !onHudUpdate) return;
-    projected.set(tower.x, tower.height + 0.4, tower.z).project(camera);
+    if (!roof || !onHudUpdate) return;
+    camera.updateMatrixWorld();
+    projected.set(roof.x, roof.y, roof.z).project(camera);
     const prev = previous.current;
-    if (!Number.isFinite(projected.x) || !Number.isFinite(projected.y) || projected.z > 1.1) {
+    if (!Number.isFinite(projected.x) || !Number.isFinite(projected.y) || Math.abs(projected.z) > 1) {
       if (prev.visible) {
         previous.current = HOVER_HUD_HIDDEN;
         onHudUpdate(HOVER_HUD_HIDDEN);
@@ -44,12 +46,12 @@ export function HoverProjectionTracker({ tower, onHudUpdate }: {
     if (prev.visible && Math.abs(x - prev.anchorX) <= 0.25 && Math.abs(y - prev.anchorY) <= 0.25) return;
     previous.current = {
       visible: true,
-      towerSequence: tower.sequence,
-      anchorX: prev.visible ? MathUtils.lerp(prev.anchorX, x, 0.22) : x,
-      anchorY: prev.visible ? MathUtils.lerp(prev.anchorY, y, 0.22) : y
+      towerSequence: roof.sequence,
+      anchorX: x,
+      anchorY: y
     };
     onHudUpdate(previous.current);
-  });
+  }, 0.5); // Towers update their roof at 0, batches render at 1.
   return null;
 }
 

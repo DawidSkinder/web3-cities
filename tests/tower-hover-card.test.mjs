@@ -81,3 +81,10 @@ test('On a short desktop, try the clear side or a closer fit above the roof befo
       `Panel overlap at ${x},${y}`);
   }
 });
+
+test('tiny Market quotes retain significant digits while ordinary prices keep four decimals', () => {
+  for (const [lastPrice, label] of [[0, '0.0000'], [0.00000441, '0.00000441'],
+    [0.00000304, '0.00000304'], [0.00000499, '0.00000499'], [2410.05, '2410.0500']]) {
+    assert.equal(cardDetails({ lastPrice, quoteAsset: 'USDT' }).subtitle, label + ' USDT');
+  }
+});

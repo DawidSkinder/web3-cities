@@ -1,3 +1,6 @@
+import { streetSurfaces } from './streets';
+import { buildCanopy, buildGroveFloor } from './terrain';
+import { facadeStyle, projectedDetail, setTowerRoof } from './towerFacade';
 import { createBirdFlock } from './birds';
 import {
   BIRTH_RISE_MS, FOCUS_GROUND_DIM, FOCUS_NON_HOVER_DIM, GROUND_DECK_Y, GROUND_GRAPHIC_Y, TOWER_VISUAL_MIN_HEIGHT,
@@ -13,7 +16,7 @@ import { TowerHoverCard } from '../ui/tower-hover-card/tower-hover-card';
 import { fmtAssetAmount, fmtUsdCompact, getTopCoinTicker } from '../ui/tower-hover-card/data';
 import { SpatialIndex } from './SpatialIndex';
 import { createFrameStore } from './frameStore';
-import { RenderBatches, useRenderBatchGroup, TOWER_BOX_GEOMETRY, TOWER_OUTLINE_GEOMETRY } from './RenderBatches';
+import { RenderBatches, useRenderBatchGroup, SEGMENT_TRANSFORM, TOWER_BOX_GEOMETRY, TOWER_OUTLINE_GEOMETRY } from './RenderBatches';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Group, InstancedMesh as ThreeInstancedMesh, Mesh, Texture } from 'three';
@@ -518,6 +521,8 @@ void main() {
 
 const RADIAL_GLOW_FRAGMENT = `
 varying vec2 vUv;
+uniform vec3 uMark;
+uniform float uScale;
 uniform vec3 uCenterColor;
 uniform vec3 uRingColor;
 uniform float uOpacity;
@@ -529,6 +534,16 @@ void main() {
   float ring = smoothstep(0.28, 0.45, r) * (1.0 - smoothstep(0.66, 0.9, r));
   vec3 col = uCenterColor * center + uRingColor * ring * 0.95 + uCenterColor * mid * 0.08;
   float alpha = center * 0.16 + ring * 0.1 + mid * 0.03;
+  // Four short survey marks aligned with the first built lot.
+  vec2 q = abs(p * vec2(uScale, -uScale) - uMark.xy);
+  float dist = length(q);
+  float aa = max(0.018, fwidth(dist));
+  if (uMark.z > 0. && dist < uMark.z + 0.45) {
+    float axis = min(q.x, q.y);
+    float tick = 1. - smoothstep(0.025, aa + 0.04, axis);
+    float rim = (1. - smoothstep(0.01, aa + 0.035, abs(dist - uMark.z))) * (1. - smoothstep(0.24, 0.45, axis));
+    alpha += 0.22 * (rim + tick * (1. - smoothstep(0.16, 0.28, abs(dist - uMark.z))));
+  }
   gl_FragColor = vec4(col, alpha * uOpacity);
 }
 `;
@@ -3620,6 +3635,8 @@ function useTopCoinsSkyline(snapshot: TopCoinsSnapshot | null) {
         const glow = avgPct >= 0 ? new Color('#f0bf79') : new Color('#a46f8a');
         const widthBase = arterial ? 0.12 : 0.08;
         const width = widthBase + avgVolNorm * (arterial ? 0.08 : 0.05);
+        // Keep the depth bias within six sub-layers, even for the 8100-series hub links.
+        const laneY = (arterial ? ARTERY_TRACE_BASE_Y : TRACE_BASE_Y) + (seed % 6) * TRACE_LAYER_STEP_Y;
         const trace: TraceDatum = {
           id: `${arterial ? 'A' : 'T'}-${key}`,
           aSequence: aSeq,
@@ -3628,7 +3645,7 @@ function useTopCoinsSkyline(snapshot: TopCoinsSnapshot | null) {
           midZ: segment.midZ,
           length: Math.max(0.9, segment.length - 0.42),
           yaw: segment.yaw,
-          y: arterial ? ARTERY_TRACE_BASE_Y + seed * 0.00045 : TRACE_BASE_Y + seed * TRACE_LAYER_STEP_Y,
+          y: laneY,
           width,
           glowWidth: width * (arterial ? 3.2 : 2.6),
           coreColor: `#${baseWarm.clone().lerp(accent, arterial ? 0.42 : 0.3).getHexString()}`,
@@ -3666,7 +3683,7 @@ function useTopCoinsSkyline(snapshot: TopCoinsSnapshot | null) {
             bx,
             bz,
             yaw: segment.yaw,
-            y: (arterial ? ARTERY_TRAFFIC_BASE_Y : TRAFFIC_SOLID_BASE_Y) + seed * 0.00025,
+            y: laneY + 0.012,
             speed,
             phase,
             color: c,
@@ -4742,6 +4759,7 @@ function AnimatedHoloTower({
   discFocusAnchorX,
   discFocusAnchorZ,
   tallestRoof,
+  hoveredRoof,
   onHoverTower,
   onSelectTower,
   preset,
@@ -4753,6 +4771,7 @@ function AnimatedHoloTower({
   discFocusAnchorX: number;
   discFocusAnchorZ: number;
   tallestRoof: TowerRoof | null;
+  hoveredRoof: TowerRoof | null;
   onHoverTower?: (sequence: number | null) => void;
   onSelectTower?: (sequence: number) => void;
   preset: CryptoCityPreset;
@@ -4849,7 +4868,7 @@ function AnimatedHoloTower({
   const isSelected = selectedTowerSequence === tower.sequence;
   const focusMode = hoveredTowerSequence != null;
 
-  useFrame((_, delta) => {
+  useFrame(({ camera, size }, delta) => {
     const group = groupRef.current;
     if (!group) return;
 
@@ -4875,11 +4894,15 @@ function AnimatedHoloTower({
       group.scale.y = 1;
     }
 
-    if (tallestRoof) {
-      tallestRoof.x = group.position.x + (topSegment.ox ?? 0);
-      tallestRoof.y = group.position.y + (topSegment.y + topSegment.height / 2) * group.scale.y;
-      tallestRoof.z = group.position.z + (topSegment.oz ?? 0);
+    const roof = hoveredRoof ?? tallestRoof;
+    if (roof) {
+      setTowerRoof(roof, group.position, topSegment, group.scale.y);
+      if (hoveredRoof && tallestRoof) Object.assign(tallestRoof, roof);
     }
+    const detail = isHovered || isSelected ? 1 : projectedDetail(
+      camera, size.height, group.position, Math.max(tower.footprintX, tower.footprintZ)
+    );
+    const reveal = RUNTIME_QUALITY_CONFIG.reducedMotion || settledRef.current ? 1 : riseT;
     const birthGlowAlpha = settledRef.current ? 1 : glowAlphaBirth;
     const nonHoverFocusFactor = focusMode && !isHovered ? focusMixRef.current : 0;
     const focusDim = MathUtils.lerp(1, FOCUS_NON_HOVER_DIM, nonHoverFocusFactor);
@@ -4887,7 +4910,7 @@ function AnimatedHoloTower({
 
     outlineMaterial.opacity = MathUtils.damp(
       outlineMaterial.opacity,
-      MathUtils.clamp(0.72 * focusDim * MathUtils.lerp(1, 1.25, hoverMixRef.current), 0, 1),
+      MathUtils.clamp((0.48 + 0.24 * detail) * focusDim * MathUtils.lerp(1, 1.25, hoverMixRef.current), 0, 1),
       10,
       delta
     );
@@ -4906,7 +4929,7 @@ function AnimatedHoloTower({
     }
     if (crownMat) {
       const crownTarget =
-        CROWN_OPACITY * tower.glowStrength * tower.capGlowBoost * birthGlowAlpha * focusDim * hoverBoost * (isTallest ? 1.06 : 1);
+        CROWN_OPACITY * (0.46 - 0.36 * detail) * tower.glowStrength * tower.capGlowBoost * birthGlowAlpha * focusDim * hoverBoost * (isTallest ? 1.06 : 1);
       crownMat.opacity = MathUtils.damp(crownMat.opacity ?? 0, MathUtils.clamp(crownTarget, 0, 1), 10, delta);
     }
     const loserHazeMat = topLoserHazeRef.current?.material as { opacity?: number; color?: Color } | undefined;
@@ -4961,6 +4984,7 @@ function AnimatedHoloTower({
 
     for (let i = 0; i < segments.length; i++) {
       const core = coreRefs.current[i];
+      if (core) core.userData.reveal = reveal;
       const shell = shellRefs.current[i];
       const edge = edgeRefs.current[i];
       const segBoost = segments[i]?.isTop ? 1.08 : 1;
@@ -4997,7 +5021,7 @@ function AnimatedHoloTower({
         shellMat.color.copy(tempColorA.copy(glowColor).lerp(presetPrimaryColor, hoverMixRef.current * 0.85));
       }
       if (shellMat) {
-        const shellTarget = GLOW_SHELL_OPACITY * tower.glowStrength * segBoost * birthGlowAlpha * focusDim * hoverBoost;
+        const shellTarget = GLOW_SHELL_OPACITY * (0.48 + 0.14 * detail) * tower.glowStrength * segBoost * birthGlowAlpha * focusDim * hoverBoost;
         shellMat.opacity = MathUtils.damp(shellMat.opacity ?? 0, MathUtils.clamp(shellTarget, 0, 1), 10, delta);
       }
 
@@ -5005,7 +5029,7 @@ function AnimatedHoloTower({
         edgeMat.color.copy(tempColorA.copy(strokeColor).lerp(presetPrimaryColor, hoverMixRef.current * 0.95));
       }
       if (edgeMat) {
-        const edgeTarget = GLOW_EDGE_OPACITY * tower.glowStrength * segBoost * birthGlowAlpha * focusDim * hoverBoost;
+        const edgeTarget = GLOW_EDGE_OPACITY * (0.12 + 0.63 * detail) * tower.glowStrength * segBoost * birthGlowAlpha * focusDim * hoverBoost;
         edgeMat.opacity = MathUtils.damp(edgeMat.opacity ?? 0, MathUtils.clamp(edgeTarget, 0, 1), 10, delta);
       }
     }
@@ -5025,7 +5049,7 @@ function AnimatedHoloTower({
               .lerp(presetPrimaryColor, hoverMixRef.current * 0.75)
           );
         }
-        const bandTarget = BAND_OPACITY * tower.glowStrength * birthGlowAlpha * localFade * focusDim * hoverBoost;
+        const bandTarget = BAND_OPACITY * (0.35 + 0.65 * detail) * tower.glowStrength * birthGlowAlpha * localFade * focusDim * hoverBoost;
         mat.opacity = MathUtils.damp(mat.opacity ?? 0, MathUtils.clamp(bandTarget, 0, 1), 10, delta);
       }
     }
@@ -5121,9 +5145,13 @@ function AnimatedHoloTower({
       </mesh>
 
       {segments.map((seg, i) => (
-        <group key={`${tower.sequence}-seg-${seg.id}-${i}`} position={[seg.ox ?? 0, seg.y, seg.oz ?? 0]} scale={[seg.sx, seg.height, seg.sz]}>
+        <group {...SEGMENT_TRANSFORM} key={`${tower.sequence}-seg-${seg.id}-${i}`} position={[seg.ox ?? 0, seg.y, seg.oz ?? 0]} scale={[seg.sx, seg.height, seg.sz]}>
           <mesh
-            userData={{ facadeSeed: tower.sequence % 997 + i * 0.137, facadeHeight: seg.height }}
+            {...SEGMENT_TRANSFORM}
+            userData={{
+              facadeSeed: tower.sequence % 997 + i * 0.137, facadeHeight: seg.height,
+              facadeStyle: facadeStyle(preset.mode, tower.districtId, seg), reveal: 1
+            }}
             castShadow={RUNTIME_QUALITY_CONFIG.shadows}
             receiveShadow={RUNTIME_QUALITY_CONFIG.shadows}
             ref={(el) => {
@@ -5143,6 +5171,7 @@ function AnimatedHoloTower({
             />
           </mesh>
           <lineSegments
+            {...SEGMENT_TRANSFORM}
             scale={[1.004, 1.004, 1.004]}
             geometry={outlineGeometries[i]}
             material={outlineMaterial}
@@ -5150,6 +5179,7 @@ function AnimatedHoloTower({
             frustumCulled={false}
           />
           <mesh
+            {...SEGMENT_TRANSFORM}
             ref={(el) => {
               shellRefs.current[i] = el;
             }}
@@ -5171,6 +5201,7 @@ function AnimatedHoloTower({
             />
           </mesh>
           <mesh
+            {...SEGMENT_TRANSFORM}
             ref={(el) => {
               edgeRefs.current[i] = el;
             }}
@@ -5617,6 +5648,7 @@ function ScreenSpaceGroundLine({
 }
 
 function CircuitBoardGround({
+  origin,
   bounds,
   preset,
   focusMode = false,
@@ -5624,6 +5656,7 @@ function CircuitBoardGround({
   introBootAlpha = 1
 }: {
   bounds: SandboxBounds;
+  origin?: TowerDatum;
   preset: CryptoCityPreset;
   focusMode?: boolean;
   marketPulse?: number;
@@ -5655,6 +5688,8 @@ function CircuitBoardGround({
   const innerRingPoints = useMemo(() => buildCircleLinePoints(windRoseRadius * 0.62, 72), [windRoseRadius]);
   const glowUniforms = useMemo(
     () => ({
+      uMark: { value: new Vector3() },
+      uScale: { value: 1 },
       uCenterColor: { value: new Color(preset.theme.groundGlowCenter) },
       uRingColor: { value: new Color(preset.theme.groundGlowRingHot) },
       uOpacity: { value: 1.02 }
@@ -5700,6 +5735,9 @@ function CircuitBoardGround({
     const r = MathUtils.clamp(smoothGlowRadiusRef.current, 30, boardSize * 0.48);
     if (glowMeshRef.current) {
       glowMeshRef.current.scale.set(r * 2.2 * introScaleRef.current, r * 2.2 * introScaleRef.current, 1);
+      glowUniforms.uScale.value = glowMeshRef.current.scale.x;
+      if (origin) glowUniforms.uMark.value.set(origin.x, origin.z, Math.max(origin.footprintX, origin.footprintZ) / 2 + 0.36);
+      else glowUniforms.uMark.value.set(0, 0, 0);
       glowUniforms.uOpacity.value =
         MathUtils.lerp(1.08, 0.8, focusMixRef.current) *
         MathUtils.lerp(1 - MARKET_PULSE_GROUND_OPACITY_BREATH, 1 + MARKET_PULSE_GROUND_OPACITY_BREATH, mood) *
@@ -5911,7 +5949,10 @@ function ParksLayer({
   const crownRef = useRef<ThreeInstancedMesh>(null);
   const trunkWireRef = useRef<ThreeInstancedMesh>(null);
   const crownWireRef = useRef<ThreeInstancedMesh>(null);
-  const crownGlowRef = useRef<ThreeInstancedMesh>(null);
+  const canopy = useMemo(buildCanopy, []);
+  const floor = useMemo(buildGroveFloor, []);
+  useEffect(() => () => { canopy.dispose(); floor.dispose(); }, [canopy, floor]);
+  const groveRef = useRef<ThreeInstancedMesh>(null);
   const fireflyRef = useRef<ThreeInstancedMesh>(null);
   const focusMixRef = useRef(0);
   const treeMatricesDirtyRef = useRef(true);
@@ -5954,16 +5995,24 @@ function ParksLayer({
     const crown = crownRef.current;
     const trunkWire = trunkWireRef.current;
     const crownWire = crownWireRef.current;
-    const crownGlow = crownGlowRef.current;
+    const grove = groveRef.current;
     const firefly = fireflyRef.current;
-    if (!trunk || !crown || !trunkWire || !crownWire || !crownGlow) return;
+    if (!trunk || !crown || !trunkWire || !crownWire || !grove) return;
 
     const count = Math.min(trees.length, Math.max(1, trunk.instanceMatrix.count));
     trunk.count = count;
     crown.count = count;
     trunkWire.count = count;
     crownWire.count = count;
-    crownGlow.count = count;
+    grove.count = parks.length;
+    parks.forEach((park, i) => {
+      posRef.current.set(park.x, TREE_BASE_Y - 0.002, park.z);
+      quatRef.current.setFromAxisAngle(upRef.current, park.yaw);
+      sclRef.current.set(park.w, 1, park.d);
+      matrixRef.current.compose(posRef.current, quatRef.current, sclRef.current);
+      grove.setMatrixAt(i, matrixRef.current);
+      grove.setColorAt(i, crownColorRef.current.set(park.patchColor).lerp(tempColorA.set(park.edgeColor), 0.14));
+    });
     if (firefly) {
       firefly.count = showFireflies
         ? Math.max(1, Math.min(fireflySources.length, Math.max(1, firefly.instanceMatrix.count)))
@@ -5986,7 +6035,7 @@ function ParksLayer({
       scl.set(Math.max(0.05, tree.crownR * 0.28), tree.trunkH, Math.max(0.05, tree.crownR * 0.28));
       matrix.compose(pos, quat, scl);
       trunk.setMatrixAt(i, matrix);
-      trunk.setColorAt(i, trunkColor.set('#ece6dc').lerp(new Color('#fff8ee'), tree.tintMix * 0.35));
+      trunk.setColorAt(i, trunkColor.set('#503c2f').lerp(tempColorA.set('#917558'), tree.tintMix * 0.35));
       scl.set(Math.max(0.05, tree.crownR * 0.29) * 1.04, tree.trunkH * 1.02, Math.max(0.05, tree.crownR * 0.29) * 1.04);
       matrix.compose(pos, quat, scl);
       trunkWire.setMatrixAt(i, matrix);
@@ -6004,15 +6053,6 @@ function ParksLayer({
       scl.set(tree.crownR * 1.06, tree.crownH * 1.03, tree.crownR * 1.06);
       matrix.compose(pos, quat, scl);
       crownWire.setMatrixAt(i, matrix);
-      scl.set(tree.crownR * 1.22, tree.crownH * 1.18, tree.crownR * 1.22);
-      matrix.compose(pos, quat, scl);
-      crownGlow.setMatrixAt(i, matrix);
-      crownGlow.setColorAt(
-        i,
-        crownColor
-          .set(preset.theme.treeGlowLow)
-          .lerp(new Color(preset.theme.treeGlowHigh), 0.25 + tree.tintMix * 0.35)
-      );
 
       if (showFireflies && firefly && i < firefly.count) {
         const fireflyTree = trees[fireflySources[i] ?? i] ?? tree;
@@ -6032,15 +6072,14 @@ function ParksLayer({
     crown.instanceMatrix.needsUpdate = true;
     trunkWire.instanceMatrix.needsUpdate = true;
     crownWire.instanceMatrix.needsUpdate = true;
-    crownGlow.instanceMatrix.needsUpdate = true;
+    grove.instanceMatrix.needsUpdate = true;
     if (firefly) firefly.instanceMatrix.needsUpdate = true;
     if (trunk.instanceColor) trunk.instanceColor.needsUpdate = true;
     if (crown.instanceColor) crown.instanceColor.needsUpdate = true;
-    if (crownGlow.instanceColor) crownGlow.instanceColor.needsUpdate = true;
+    if (grove.instanceColor) grove.instanceColor.needsUpdate = true;
     if (firefly?.instanceColor) firefly.instanceColor.needsUpdate = true;
   }, [
-    fireflySources.length,
-    preset.theme.treeGlowHigh,
+    parks, parks.length, fireflySources.length,
     preset.theme.treeGlowLow,
     preset.theme.warm,
     showFireflies,
@@ -6056,8 +6095,7 @@ function ParksLayer({
     const crown = crownRef.current;
     const trunkWire = trunkWireRef.current;
     const crownWire = crownWireRef.current;
-    const crownGlow = crownGlowRef.current;
-    if (treeMatricesDirtyRef.current && trunk && crown && trunkWire && crownWire && crownGlow) {
+    if (treeMatricesDirtyRef.current && trunk && crown && trunkWire && crownWire) {
       let hasGrowingTree = false;
       const matrix = matrixRef.current;
       const pos = posRef.current;
@@ -6069,7 +6107,6 @@ function ParksLayer({
       crown.count = count;
       trunkWire.count = count;
       crownWire.count = count;
-      crownGlow.count = count;
       for (let i = 0; i < count; i++) {
         const tree = trees[i];
         if (!tree) continue;
@@ -6105,16 +6142,12 @@ function ParksLayer({
         scl.set(tree.crownR * 1.06 * crownScaleXZ, Math.max(0.0001, crownH * 1.03), tree.crownR * 1.06 * crownScaleXZ);
         matrix.compose(pos, quat, scl);
         crownWire.setMatrixAt(i, matrix);
-        scl.set(tree.crownR * 1.22 * crownScaleXZ, Math.max(0.0001, crownH * 1.18), tree.crownR * 1.22 * crownScaleXZ);
-        matrix.compose(pos, quat, scl);
-        crownGlow.setMatrixAt(i, matrix);
       }
       treeMatricesDirtyRef.current = hasGrowingTree;
       trunk.instanceMatrix.needsUpdate = true;
       crown.instanceMatrix.needsUpdate = true;
       trunkWire.instanceMatrix.needsUpdate = true;
       crownWire.instanceMatrix.needsUpdate = true;
-      crownGlow.instanceMatrix.needsUpdate = true;
     }
 
     const trunkMat = trunkRef.current?.material as { opacity?: number; color?: Color } | undefined;
@@ -6130,11 +6163,11 @@ function ParksLayer({
       }
     }
     const trunkWireMat = trunkWireRef.current?.material as { opacity?: number } | undefined;
-    if (trunkWireMat) trunkWireMat.opacity = MathUtils.damp(trunkWireMat.opacity ?? 0.72, 0.72 * dimScale, 8.5, delta);
+    if (trunkWireMat) trunkWireMat.opacity = MathUtils.damp(trunkWireMat.opacity ?? 0.28, 0.28 * dimScale, 8.5, delta);
     const crownWireMat = crownWireRef.current?.material as { opacity?: number } | undefined;
-    if (crownWireMat) crownWireMat.opacity = MathUtils.damp(crownWireMat.opacity ?? 0.78, 0.78 * dimScale, 8.5, delta);
-    const crownGlowMat = crownGlowRef.current?.material as { opacity?: number } | undefined;
-    if (crownGlowMat) crownGlowMat.opacity = MathUtils.damp(crownGlowMat.opacity ?? 0.16, 0.16 * dimScale, 8.5, delta);
+    if (crownWireMat) crownWireMat.opacity = MathUtils.damp(crownWireMat.opacity ?? 0.24, 0.24 * dimScale, 8.5, delta);
+    const groveMat = groveRef.current?.material as { opacity?: number } | undefined;
+    if (groveMat) groveMat.opacity = MathUtils.damp(groveMat.opacity ?? 0.21, 0.21 * dimScale, 8.5, delta);
     const fireflyMat = fireflyRef.current?.material as { opacity?: number } | undefined;
     if (fireflyMat) {
       const base = RUNTIME_QUALITY_CONFIG.reducedMotion ? 0.13 : 0.2;
@@ -6199,7 +6232,6 @@ function ParksLayer({
       <instancedMesh ref={trunkRef} args={[undefined, undefined, Math.max(1, trees.length)]} renderOrder={2.72} frustumCulled={false}>
         <cylinderGeometry args={[0.08, 0.1, 1, 6]} />
         <meshBasicMaterial
-          vertexColors
           transparent
           opacity={0.96}
           toneMapped={false}
@@ -6211,7 +6243,7 @@ function ParksLayer({
         />
       </instancedMesh>
       <instancedMesh ref={crownRef} args={[undefined, undefined, Math.max(1, trees.length)]} renderOrder={2.75} frustumCulled={false}>
-        <coneGeometry args={[1, 1, 7]} />
+        <primitive object={canopy} attach="geometry" />
         <meshBasicMaterial
           vertexColors
           transparent
@@ -6231,7 +6263,7 @@ function ParksLayer({
           color="#fff3de"
           wireframe
           transparent
-          opacity={0.72}
+          opacity={0.28}
           toneMapped={false}
           depthTest
           depthWrite={false}
@@ -6246,7 +6278,7 @@ function ParksLayer({
           color="#fff5e3"
           wireframe
           transparent
-          opacity={0.78}
+          opacity={0.24}
           toneMapped={false}
           depthTest
           depthWrite={false}
@@ -6255,12 +6287,12 @@ function ParksLayer({
           polygonOffsetUnits={-2}
         />
       </instancedMesh>
-      <instancedMesh ref={crownGlowRef} args={[undefined, undefined, Math.max(1, trees.length)]} renderOrder={2.762} frustumCulled={false}>
-        <coneGeometry args={[1, 1, 7]} />
+      <instancedMesh ref={groveRef} args={[undefined, undefined, Math.max(1, parks.length)]} renderOrder={2.71} frustumCulled={false}>
+        <primitive object={floor} attach="geometry" />
         <meshBasicMaterial
           vertexColors
           transparent
-          opacity={0.16}
+          opacity={0.21}
           toneMapped={false}
           depthTest
           depthWrite={false}
@@ -6347,8 +6379,8 @@ function TraceStrips({
     );
     const clutterFade = MathUtils.lerp(1, 0.86, MathUtils.clamp(clutter, 0, 1));
     const introAlpha = MathUtils.clamp(introLifeAlpha, 0, 1);
-    const finalGlowOpacity = glowOpacity * clutterFade * introAlpha;
-    const finalCoreOpacity = coreOpacity * clutterFade * introAlpha;
+    const finalGlowOpacity = glowOpacity * clutterFade * introAlpha * (arterial ? 0.68 : 0.48 - 0.16 * visCurve);
+    const finalCoreOpacity = coreOpacity * clutterFade * introAlpha * (arterial ? 0.94 : 0.86 - 0.24 * visCurve);
     const perfNowMs = performance.now();
     const wallNowMs = Date.now();
     for (let i = 0; i < traces.length; i++) {
@@ -6416,6 +6448,7 @@ function TraceStrips({
             />
           </mesh>
           <mesh
+            userData={{ street: true }}
             position={[0, 0.0022, 0]}
             renderOrder={arterial ? 4.62 : 4.1}
             ref={(el) => {
@@ -7150,6 +7183,9 @@ const SandboxScene = memo(function SandboxScene({
     heights.sort((a, b) => a - b);
     return percentileFromSorted(heights, 0.75);
   }, [towers]);
+  const hoveredRoof = useMemo(() => hoveredTowerSequence == null ? null : {
+    sequence: hoveredTowerSequence, x: 0, y: 0, z: 0
+  }, [hoveredTowerSequence]);
   const tallestRoof = useMemo(() => tallestTowerSequence == null ? null : {
     sequence: tallestTowerSequence, x: 0, y: 0, z: 0
   }, [tallestTowerSequence]);
@@ -7188,12 +7224,12 @@ const SandboxScene = memo(function SandboxScene({
   const transitionHideNetwork = transitionLoad > 0.08 || introNetworkAlpha <= 0.01;
   const tracesRender = useMemo(() => {
     if (transitionHideNetwork) return [] as TraceDatum[];
-    return traces;
-  }, [traces, transitionHideNetwork]);
+    return streetSurfaces(towers, traces);
+  }, [towers, towers.length, traces, traces.length, transitionHideNetwork]);
   const arterialTracesRender = useMemo(() => {
     if (transitionHideNetwork) return [] as TraceDatum[];
-    return arterialTraces;
-  }, [arterialTraces, transitionHideNetwork]);
+    return streetSurfaces(towers, arterialTraces);
+  }, [towers, towers.length, arterialTraces, arterialTraces.length, transitionHideNetwork]);
   const trafficRender = useMemo(() => {
     if (transitionHideNetwork) return [] as TrafficParticleDatum[];
     return trafficParticles;
@@ -7338,6 +7374,7 @@ const SandboxScene = memo(function SandboxScene({
       />
 
       <CircuitBoardGround
+        origin={towers[0]}
         bounds={bounds}
         preset={preset}
         focusMode={focusMode}
@@ -7374,7 +7411,7 @@ const SandboxScene = memo(function SandboxScene({
       />
       <TrafficParticles particles={trafficRender} focusMode={focusMode} introLifeAlpha={fx.introLifeAlpha} clutter={fx.clutter} />
       {isCryptoCityMode(mode) ? <BirdFlock towers={towers} cityRadius={bounds.radius} onBirdCountChange={onBirdCountChange} /> : null}
-      <HoverProjectionTracker tower={hoveredTower} onHudUpdate={onHoverHudUpdate} />
+      <HoverProjectionTracker roof={hoveredTower ? hoveredRoof : null} onHudUpdate={onHoverHudUpdate} />
 
       {/* Render band 6: tower bodies and holo layers remain the top visual anchors */}
       <group renderOrder={6}>
@@ -7386,6 +7423,7 @@ const SandboxScene = memo(function SandboxScene({
             selectedTowerSequence={selectedTowerSequence}
             discFocusAnchorX={discFocusAnchor.x}
             discFocusAnchorZ={discFocusAnchor.z}
+            hoveredRoof={hoveredTowerSequence === tower.sequence ? hoveredRoof : null}
             tallestRoof={tallestTowerSequence === tower.sequence ? tallestRoof : null}
             onHoverTower={requestHoverTower}
             onSelectTower={requestSelectTower}
@@ -7422,7 +7460,7 @@ export function BtcSpotBuysSandbox({
   preset: CryptoCityPreset;
   onModeChange?: (nextMode: CityMode) => void;
 }) {
-  const { events } = useBlockEventStore();
+  const { events, feed } = useBlockEventStore();
   const btcData = useAppendOnlyTowers(events, preset);
   const active = btcData;
   const {
@@ -7454,7 +7492,7 @@ export function BtcSpotBuysSandbox({
   const [cancelCinematicFlyoverSignal, setCancelCinematicFlyoverSignal] = useState(0);
   const btcGroundIntroBootAlpha = useBtcGroundIntroBootAlpha();
   const topFx = undefined;
-  const metricPanel = useMemo(() => deriveBtcCityMetrics({ towers, events, preset }), [events, preset, towers]);
+  const metricPanel = useMemo(() => deriveBtcCityMetrics({ towers, events, preset, feed }), [active.version, events, feed, preset, towers]);
   const cinematicFlyoverEnabled = btcGroundIntroBootAlpha >= 0.995 && towers.length >= 10;
 
   useEffect(() => {
@@ -7561,6 +7599,7 @@ export function BtcSpotBuysSandbox({
         mode={mode}
         onModeChange={onModeChange}
         metricPanel={metricPanel}
+        hoveredId={hoveredTower?.sequence}
         onCinematicFlyover={handleCinematicFlyover}
         onExitCinematicFlyover={cancelCinematicFlyover}
         cinematicFlyoverEnabled={cinematicFlyoverEnabled}

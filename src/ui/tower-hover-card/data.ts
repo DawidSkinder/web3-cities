@@ -59,7 +59,8 @@ export function cardDetails(tower: CardTower, ticker?: string) {
     };
   }
   const change = tower.priceChangePercent ?? 0;
-  const price = (tower.lastPrice ?? 0).toFixed(4);
+  const quote = tower.lastPrice ?? 0;
+  const price = quote > 0 && quote < 0.001 ? quote.toPrecision(3) : quote.toFixed(4);
   return {
     title: getTopCoinTicker(tower.symbol, tower.baseAsset),
     subtitle: tower.quoteAsset ? `${price} ${tower.quoteAsset}` : `Price ${price}`,

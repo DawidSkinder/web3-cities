@@ -1,3 +1,8 @@
+import { streetSurfaces } from './streets';
+import { buildCanopy, buildGroveFloor } from './terrain';
+import type { MeshBasicMaterial } from 'three';
+import { arrangeDiscs, type Disc } from './discLayout';
+import { facadeStyle, projectedDetail, setTowerRoof } from './towerFacade';
 import { createBirdFlock } from './birds';
 import {
   BIRTH_RISE_MS, FOCUS_GROUND_DIM, FOCUS_NON_HOVER_DIM, GROUND_DECK_Y, GROUND_GRAPHIC_Y, TOWER_VISUAL_MIN_HEIGHT,
@@ -16,7 +21,7 @@ import { hashString32, hashUnitString, type TopCoinsLayoutNode, type TopCoinsLay
 import { SpatialIndex } from './SpatialIndex';
 import { readFrameValue, type FrameValue } from './frameValue';
 import { createFrameStore } from './frameStore';
-import { RenderBatches, useRenderBatchGroup, TOWER_BOX_GEOMETRY, TOWER_OUTLINE_GEOMETRY } from './RenderBatches';
+import { RenderBatches, useRenderBatchGroup, SEGMENT_TRANSFORM, TOWER_BOX_GEOMETRY, TOWER_OUTLINE_GEOMETRY } from './RenderBatches';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Group, InstancedMesh as ThreeInstancedMesh, Mesh, Texture } from 'three';
@@ -108,7 +113,7 @@ type TowerDatum = {
   isTopLoser?: boolean;
   isTopVolume?: boolean;
   discRevealAt?: number;
-  discOcclusion?: number;
+  discOrder?: number;
   isDiscPriority?: boolean;
   sparkUntilMs?: number;
 };
@@ -542,8 +547,11 @@ void main() {
 }
 `;
 
+const tierRadii = [10, 24, 38, 52, 66];
 const RADIAL_GLOW_FRAGMENT = `
 varying vec2 vUv;
+uniform vec3 uMark;
+uniform float uScale;
 uniform vec3 uCenterColor;
 uniform vec3 uRingColor;
 uniform float uOpacity;
@@ -555,6 +563,18 @@ void main() {
   float ring = smoothstep(0.28, 0.45, r) * (1.0 - smoothstep(0.66, 0.9, r));
   vec3 col = uCenterColor * center + uRingColor * ring * 0.95 + uCenterColor * mid * 0.08;
   float alpha = center * 0.16 + ring * 0.1 + mid * 0.03;
+  // The layout solver uses nominal radii with radial jitter. Draw disconnected
+  // arcs only in the gaps, never a hard boundary through a displaced lot.
+  float radius = r * uScale * 0.5;
+  float px = max(0.012, fwidth(radius));
+  float tier = floor((radius - ${tierRadii[0]}.0) / ${tierRadii[1] - tierRadii[0]}.0 + 0.5);
+  float offset = abs(radius - (${tierRadii[0]}.0 + tier * ${tierRadii[1] - tierRadii[0]}.0 - 4.0));
+  if (tier >= 0. && tier < uMark.y && offset < px + 0.09) {
+    vec2 dir = abs(p) / max(0.001, r * 0.5);
+    float arc = smoothstep(0.06, 0.10, abs(dir.x - dir.y)) * (1. - smoothstep(0.26, 0.39, abs(dir.x - dir.y)));
+    float highlighted = 1. - step(0.5, abs(tier - uMark.x));
+    alpha += (0.046 + 0.16 * highlighted) * arc * (1. - smoothstep(0., px + 0.08, offset));
+  }
   gl_FragColor = vec4(col, alpha * uOpacity);
 }
 `;
@@ -586,10 +606,6 @@ const tempColorC = new Color();
 const TOP_DISC_BODY_GEOMETRY = new CircleGeometry(0.72, 40);
 const TOP_DISC_FACE_GEOMETRY = new CircleGeometry(0.58, 40);
 const TOP_DISC_RING_GEOMETRY = new TorusGeometry(0.68, 0.04, 10, 48);
-const topCoinDiscScreenRegistry = new Map<
-  number,
-  { x: number; y: number; rank: number; updatedAt: number }
->();
 const PROGRESSIVE_LAYERS_DISABLED: ProgressiveLayerState = {
   streets: false,
   discs: false,
@@ -2463,7 +2479,7 @@ type TopCoinSymbolState = {
   discRevealAt: number;
   discRevealDelayMs?: number;
   updateStartAt: number;
-  discOcclusion: number;
+  discOrder: number;
   sparkUntilMs: number;
   introDelayMs?: number;
 };
@@ -2551,7 +2567,6 @@ async function buildTopCoinsLayoutTargets({
     tierCounts[rankTier(item.rank)] += 1;
   }
 
-  const tierRadii = [10, 24, 38, 52, 66];
   for (let idx = 0; idx < ordered.length; idx++) {
     const item = ordered[idx];
     const districtId = rankTier(item.rank);
@@ -3324,7 +3339,7 @@ function useTopCoinsSkyline(
                   a.rankByQuoteVolume - b.rankByQuoteVolume ||
                   a.symbol.localeCompare(b.symbol)
               );
-        return new Set(source.slice(0, runtimeProfile.discPriorityLimit).map((item) => item.symbol));
+        return new Map(source.slice(0, runtimeProfile.discPriorityLimit).map((item, index) => [item.symbol, index]));
       })();
       let changedTowers = 0;
       let heightDeltaSum = 0;
@@ -3466,7 +3481,7 @@ function useTopCoinsSkyline(
             discRevealAt,
             discRevealDelayMs,
             updateStartAt: animNowMs,
-            discOcclusion: 0,
+            discOrder: 0,
             sparkUntilMs: 0,
             introDelayMs: isIntroApply ? delay : undefined
           });
@@ -3568,21 +3583,7 @@ function useTopCoinsSkyline(
         .sort((a, b) => a.rank - b.rank);
 
       for (const state of activeStates) {
-        state.discOcclusion = 0;
-      }
-      for (let i = 0; i < activeStates.length; i++) {
-        const a = activeStates[i];
-        for (let j = i + 1; j < activeStates.length; j++) {
-          const b = activeStates[j];
-          const dist = Math.hypot(a.xTarget - b.xTarget, a.zTarget - b.zTarget);
-          if (dist > 6.9) continue;
-          const overlap = smoothstep01(remapClamped(6.9 - dist, 0, 6.9));
-          if (a.rank < b.rank) {
-            b.discOcclusion = Math.max(b.discOcclusion, overlap);
-          } else {
-            a.discOcclusion = Math.max(a.discOcclusion, overlap);
-          }
-        }
+        state.discOrder = prioritizedDiscSymbols.get(state.symbol) ?? TOP_COINS_UNIVERSE_LIMIT + state.rank;
       }
 
       const shouldBuildDecorativeNow = true;
@@ -3651,6 +3652,8 @@ function useTopCoinsSkyline(
           const glow = avgPct >= 0 ? new Color('#f0bf79') : new Color('#a46f8a');
           const widthBase = arterial ? 0.12 : 0.08;
           const width = widthBase + avgVolNorm * (arterial ? 0.08 : 0.05);
+          // Keep the depth bias within six sub-layers, even for the 8100-series hub links.
+          const laneY = (arterial ? ARTERY_TRACE_BASE_Y : TRACE_BASE_Y) + (seed % 6) * TRACE_LAYER_STEP_Y;
           const trace: TraceDatum = {
             id: `${arterial ? 'A' : 'T'}-${key}`,
             aSequence: aSeq,
@@ -3659,7 +3662,7 @@ function useTopCoinsSkyline(
             midZ: segment.midZ,
             length: Math.max(0.9, segment.length - 0.42),
             yaw: segment.yaw,
-            y: arterial ? ARTERY_TRACE_BASE_Y + seed * 0.00045 : TRACE_BASE_Y + seed * TRACE_LAYER_STEP_Y,
+            y: laneY,
             width,
             glowWidth: width * (arterial ? 3.2 : 2.6),
             coreColor: `#${baseWarm.clone().lerp(accent, arterial ? 0.42 : 0.3).getHexString()}`,
@@ -3697,7 +3700,7 @@ function useTopCoinsSkyline(
               bx,
               bz,
               yaw: segment.yaw,
-              y: (arterial ? ARTERY_TRAFFIC_BASE_Y : TRAFFIC_SOLID_BASE_Y) + seed * 0.00025,
+              y: laneY + 0.012,
               speed,
               phase,
               color: c,
@@ -4208,7 +4211,7 @@ function useTopCoinsSkyline(
         isTopLoser: state.isTopLoser,
         isTopVolume: state.isTopVolume,
         discRevealAt: state.discRevealAt,
-        discOcclusion: state.discOcclusion,
+        discOrder: state.discOrder,
         isDiscPriority: state.isDiscPriority,
         sparkUntilMs: state.sparkUntilMs
       });
@@ -4636,19 +4639,19 @@ function getTopCoinTickerTexture(ticker: string, options: TopCoinsDiscTextureOpt
   ctx.fillStyle = '#fff7ea';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const label = tickerKey.length > 5 ? tickerKey.slice(0, 5) : tickerKey;
+  const label = tickerKey;
   const fontSize = Math.max(
     Math.floor(canvas.width * 0.22),
     Math.floor(canvas.width * (label.length <= 3 ? 0.31 : label.length === 4 ? 0.27 : 0.23))
   );
   ctx.lineWidth = Math.max(3, canvas.width * 0.02);
   ctx.strokeStyle = 'rgba(7,9,12,0.86)';
-  ctx.font = `900 ${fontSize}px ui-sans-serif, system-ui, sans-serif`;
+  ctx.font = `600 ${fontSize}px Syne, sans-serif`;
   ctx.shadowColor = 'rgba(247,147,26,0.25)';
   ctx.shadowBlur = Math.max(4, canvas.width * 0.016);
-  ctx.strokeText(label, center, center);
+  ctx.strokeText(label, center, center, canvas.width * 0.88);
   ctx.shadowBlur = 0;
-  ctx.fillText(label, center, center);
+  ctx.fillText(label, center, center, canvas.width * 0.88);
 
   const texture = finalizeTopCoinDiscTexture(finalizeCanvasTexture(new CanvasTexture(canvas)), {
     generateMipmaps: options.fallbackMipmaps
@@ -4795,7 +4798,33 @@ function useTopCoinDiscTexture(
   return state;
 }
 
+function DiscLayout({ candidates, flying }: { candidates: Disc[]; flying: boolean }) {
+  const panels = useRef<DOMRect[]>([]);
+  useLayoutEffect(() => {
+    const corners = document.querySelectorAll<HTMLElement>('.web3-ui__corner');
+    const measure = () => {
+      panels.current = Array.from(corners, el => el.getBoundingClientRect()).filter(r => r.width && r.height);
+    };
+    const observer = new ResizeObserver(measure);
+    corners.forEach(el => {
+      observer.observe(el);
+      el.addEventListener('animationend', measure);
+    });
+    window.addEventListener('resize', measure);
+    measure();
+    return () => {
+      observer.disconnect();
+      corners.forEach(el => el.removeEventListener('animationend', measure));
+      window.removeEventListener('resize', measure);
+    };
+  }, [flying]);
+  useFrame(() => arrangeDiscs(candidates, flying ? [] : panels.current), 0.25);
+  return null;
+}
+
 function TopCoinLogoDisc({
+  candidates,
+  top,
   tower,
   flyoverActive,
   focusMode,
@@ -4808,6 +4837,8 @@ function TopCoinLogoDisc({
   clutter = 0,
   transitionLoad = 0
 }: {
+  candidates: Disc[];
+  top: ReturnType<typeof buildTowerSegments>[number];
   tower: TowerDatum;
   focusMode: boolean;
   isHovered: boolean;
@@ -4839,119 +4870,71 @@ function TopCoinLogoDisc({
     texture.needsUpdate = true;
   }, [discTextureOptions.allowTextureAnisotropy, gl, texture]);
 
-  useEffect(() => {
-    return () => {
-      topCoinDiscScreenRegistry.delete(tower.sequence);
-    };
-  }, [tower.sequence]);
-
+  const disc = useMemo<Disc>(() => ({ x: 0, y: 0, radius: 0, order: 0, blocked: false }), []);
+  const opacity = useRef(0);
   useFrame(({ clock }, delta) => {
     const g = groupRef.current;
     if (!g) return;
-    const t = clock.getElapsedTime() + tower.sequence * 0.015;
+    const subject = isHovered || isSelected || (flyoverActive && tower.isTopGainer);
+    let priorityAlpha = subject ? 1 : flyoverActive ? 0 : tower.isDiscPriority ? 1 : 0;
+    if (!priorityAlpha && !flyoverActive) {
+      const zoom = smoothstep01(remapClamped(camera.position.length(), 24, 14));
+      if (zoom > 0) {
+        const radius = MathUtils.lerp(4.2, 24, zoom);
+        const dist = Math.hypot(tower.x - focusAnchorX, tower.z - focusAnchorZ);
+        priorityAlpha = zoom * (1 - smoothstep01(remapClamped(dist, radius * 0.4, radius)));
+      }
+    }
+    if (!priorityAlpha && opacity.current < 0.003) {
+      g.visible = false;
+      disc.blocked = false;
+      return;
+    }
     g.quaternion.copy(camera.quaternion);
-    const isForceVisible = isHovered || isSelected || (flyoverActive && tower.isTopGainer);
-    const camDist = camera.position.length();
-    const rank = tower.rank ?? TOP_COINS_UNIVERSE_LIMIT;
-    const isPriority = Boolean(tower.isDiscPriority);
-    const zoomRevealT = smoothstep01(remapClamped(camDist, 24, 14));
-    const focusDist = Math.hypot(tower.x - focusAnchorX, tower.z - focusAnchorZ);
-    const contextualRadius = MathUtils.lerp(4.2, 24, zoomRevealT);
-    const contextualFade = 1 - smoothstep01(remapClamped(focusDist, contextualRadius * 0.4, contextualRadius));
-    const contextualAlpha = zoomRevealT * contextualFade;
-    const priorityAlpha = isForceVisible ? 1 : flyoverActive ? 0 : isPriority ? 1 : contextualAlpha;
     const introDelay =
       tower.discRevealAt && tower.discRevealAt > 0 ? MathUtils.clamp((performance.now() - tower.discRevealAt) / 900, 0, 1) : 1;
     const introFade = MathUtils.clamp(readFrameValue(introLifeAlpha), 0, 1) * introDelay;
     const transitionVisibility = 1 - smoothstep01(remapClamped(readFrameValue(transitionLoad), 0.05, 0.22));
     const baseLodAlpha = MathUtils.clamp(priorityAlpha * introFade * transitionVisibility, 0, 1);
-    const trackScreenOcclusion = Boolean(texture) || isForceVisible;
-
-    // Keep very-low-priority discs nearly free in far/default views.
-    if (!trackScreenOcclusion || (!isForceVisible && baseLodAlpha < 0.01 && !isPriority)) {
-      topCoinDiscScreenRegistry.delete(tower.sequence);
-    }
-
-    g.position.set(0, tower.height + 2.7, 0);
-    g.getWorldPosition(worldPosRef.current);
-    const distance = camera.position.distanceTo(worldPosRef.current);
+    const world = worldPosRef.current;
+    g.position.set(top.ox ?? 0, tower.height + 2.7, top.oz ?? 0);
+    g.getWorldPosition(world);
+    const distance = camera.position.distanceTo(world);
     const baseScale = MathUtils.clamp(1.16 + distance * 0.0104, 1.35, 4.35);
-    // One-way boost: large/tall towers get larger discs; baseline towers never get smaller.
-    const towerBoostT = smoothstep01(remapClamped(tower.height, 30, 90));
-    let scale = baseScale * MathUtils.lerp(1, 1.26, towerBoostT);
-    const fovDeg = (camera as { fov?: number }).fov ?? 50;
-    const worldPerPx = (2 * distance * Math.tan(MathUtils.degToRad(fovDeg * 0.5))) / Math.max(320, size.height);
-    const minReadableScale = worldPerPx * 42;
-    scale = Math.max(scale, minReadableScale);
-    const clearance = MathUtils.clamp(1.2 + tower.height * 0.12 + scale * 0.1, 1.6, 5.6);
-    g.position.set(0, tower.height + clearance, 0);
-    g.scale.set(scale, scale, scale);
-    if (ringRef.current) ringRef.current.rotation.z = t * 0.58;
-    if (bodyRef.current) bodyRef.current.rotation.z = -t * 0.14;
-    if (discRef.current) discRef.current.rotation.z = Math.sin(t * 0.35) * 0.04;
-    if (fallbackPlateRef.current) fallbackPlateRef.current.rotation.z = Math.sin(t * 0.35) * 0.04;
-
-    const projected = ndcRef.current.copy(worldPosRef.current).project(camera);
-    const nowPerf = performance.now();
-    if (trackScreenOcclusion && (baseLodAlpha >= 0.01 || isForceVisible)) {
-      topCoinDiscScreenRegistry.set(tower.sequence, {
-        x: projected.x,
-        y: projected.y,
-        rank,
-        updatedAt: nowPerf
-      });
-    }
-
-    let screenOcclusion = tower.discOcclusion ?? 0;
-    if (trackScreenOcclusion && (baseLodAlpha >= 0.02 || isForceVisible)) {
-      const screenThresholdX = 0.11 * MathUtils.clamp(1200 / Math.max(320, size.width), 0.78, 1.4);
-      const screenThresholdY = 0.15 * MathUtils.clamp(900 / Math.max(320, size.height), 0.78, 1.4);
-      for (const [sequence, other] of topCoinDiscScreenRegistry) {
-        if (sequence === tower.sequence) continue;
-        if (other.updatedAt < nowPerf - 120) continue;
-        if (other.rank >= rank) continue;
-        const dx = Math.abs(other.x - projected.x);
-        const dy = Math.abs(other.y - projected.y);
-        const ox = 1 - smoothstep01(remapClamped(dx, 0, screenThresholdX));
-        const oy = 1 - smoothstep01(remapClamped(dy, 0, screenThresholdY));
-        const overlap = ox * oy;
-        if (overlap > screenOcclusion) {
-          screenOcclusion = overlap;
-        }
-      }
-    }
-
-    const occlusionFade = isForceVisible ? 1 : 1 - MathUtils.clamp(screenOcclusion * 0.8, 0, 0.8);
-    const clutterFade = MathUtils.lerp(1, 0.84, MathUtils.clamp(readFrameValue(clutter), 0, 1));
-    const lodAlpha = MathUtils.clamp(baseLodAlpha * occlusionFade * clutterFade, 0, 1);
-    if (!isForceVisible && screenOcclusion > 0.3) {
-      const stagger = MathUtils.lerp(
-        0,
-        0.24,
-        smoothstep01(remapClamped(screenOcclusion, 0.3, 1)) * MathUtils.clamp(rank / TOP_COINS_UNIVERSE_LIMIT, 0.45, 1)
-      );
-      g.position.y += stagger;
-    }
-
+    const boost = MathUtils.lerp(1, 1.26, smoothstep01(remapClamped(tower.height, 30, 90)));
+    const focal = camera.projectionMatrix.elements[5] * size.height * 0.5;
+    const scale = Math.max(baseScale * boost, distance * (subject ? 42 : 34) / focal);
+    g.position.y = tower.height + Math.max(scale * 0.82, MathUtils.clamp(1.2 + tower.height * 0.12 + scale * 0.1, 1.6, 5.6));
+    g.scale.setScalar(scale);
+    if (ringRef.current) ringRef.current.rotation.z = clock.elapsedTime * 0.58;
+    g.getWorldPosition(world);
+    const projected = ndcRef.current.copy(world).applyMatrix4(camera.matrixWorldInverse);
+    const depth = -projected.z;
+    projected.applyMatrix4(camera.projectionMatrix);
+    disc.x = (1 + projected.x) * size.width * 0.5;
+    disc.y = (1 - projected.y) * size.height * 0.5;
+    disc.radius = 0.72 * scale * focal / depth;
+    disc.order = isHovered ? -3 : isSelected ? -2 : subject ? -1 : tower.discOrder ?? Infinity;
+    const inView = depth > 0 && Math.abs(projected.z) <= 1 &&
+      Math.abs(disc.x - size.width / 2) <= size.width / 2 + disc.radius &&
+      Math.abs(disc.y - size.height / 2) <= size.height / 2 + disc.radius;
+    if (inView && baseLodAlpha >= 0.01) candidates.push(disc);
+    // Consume the last complete layout, never a partial set in React mount order.
+    const target = inView && !disc.blocked ? baseLodAlpha : 0;
+    opacity.current = MathUtils.damp(opacity.current, target, target < opacity.current ? 16 : subject ? 12 : 5, delta);
+    g.visible = inView && opacity.current >= 0.003;
+    if (!g.visible) return;
+    const lodAlpha = opacity.current * MathUtils.lerp(1, 0.88, MathUtils.clamp(readFrameValue(clutter), 0, 1));
     const dimFactor = focusMode && !isHovered ? FOCUS_NON_HOVER_DIM : 1;
-    const hoverBoost = isHovered ? 1.2 : 1;
-    const bodyMat = bodyRef.current?.material as { opacity?: number } | undefined;
-    if (bodyMat) bodyMat.opacity = MathUtils.damp(bodyMat.opacity ?? 0.72, 0.72 * dimFactor * hoverBoost * lodAlpha, 8, delta);
-    const plateMat = fallbackPlateRef.current?.material as { opacity?: number } | undefined;
-    if (plateMat) {
-      const plateTarget = usingFallback
-        ? 0.66 * dimFactor * hoverBoost * lodAlpha
-        : !texture
-          ? 0.18 * dimFactor * hoverBoost * lodAlpha
-          : 0;
-      plateMat.opacity = MathUtils.damp(plateMat.opacity ?? 0, plateTarget, 8, delta);
-    }
-    const discMat = discRef.current?.material as { opacity?: number } | undefined;
-    if (discMat) discMat.opacity = MathUtils.damp(discMat.opacity ?? 0.96, 0.96 * dimFactor * hoverBoost * lodAlpha, 9, delta);
-    // Keep the decoded logo ready for an immediate reveal, without drawing its fully faded face.
-    if (discRef.current && discMat) discRef.current.visible = (discMat.opacity ?? 0) > 1e-8;
-    const ringMat = ringRef.current?.material as { opacity?: number } | undefined;
-    if (ringMat) ringMat.opacity = MathUtils.damp(ringMat.opacity ?? 0.34, 0.34 * dimFactor * hoverBoost * lodAlpha, 8, delta);
+    const alpha = dimFactor * lodAlpha;
+    const body = bodyRef.current?.material as MeshBasicMaterial;
+    const plate = fallbackPlateRef.current?.material as MeshBasicMaterial;
+    const face = discRef.current?.material as MeshBasicMaterial;
+    const ring = ringRef.current?.material as MeshBasicMaterial;
+    if (body) body.opacity = (subject ? 0.68 : 0.38) * alpha;
+    if (plate) plate.opacity = (usingFallback ? 0.86 : !texture ? 0.18 : 0) * alpha;
+    if (face) face.opacity = alpha;
+    if (ring) ring.opacity = (subject ? 0.64 : 0.26) * alpha;
   });
 
   if (tower.mode !== 'top200') return null;
@@ -5004,12 +4987,14 @@ function TopCoinLogoDisc({
 }
 
 function AnimatedHoloTower({
+  candidates,
   tower,
   hoveredTowerSequence,
   selectedTowerSequence,
   discFocusAnchorX,
   discFocusAnchorZ,
   tallestRoof,
+  hoveredRoof,
   onHoverTower,
   onSelectTower,
   topFx,
@@ -5022,7 +5007,9 @@ function AnimatedHoloTower({
   selectedTowerSequence: number | null;
   discFocusAnchorX: number;
   discFocusAnchorZ: number;
+  candidates: Disc[];
   tallestRoof: TowerRoof | null;
+  hoveredRoof: TowerRoof | null;
   onHoverTower?: (sequence: number | null) => void;
   onSelectTower?: (sequence: number) => void;
   topCoinsRuntimeProfile?: TopCoinsRuntimeProfile;
@@ -5148,7 +5135,7 @@ function AnimatedHoloTower({
     [discTexturesReady, isHovered, isSelected, topCoinsRuntimeProfile, tower.isDiscPriority]
   );
 
-  useFrame((_, delta) => {
+  useFrame(({ camera, size }, delta) => {
     const group = groupRef.current;
     if (!group) return;
 
@@ -5174,11 +5161,15 @@ function AnimatedHoloTower({
       group.scale.y = 1;
     }
 
-    if (tallestRoof) {
-      tallestRoof.x = group.position.x + (topSegment.ox ?? 0);
-      tallestRoof.y = group.position.y + (topSegment.y + topSegment.height / 2) * group.scale.y;
-      tallestRoof.z = group.position.z + (topSegment.oz ?? 0);
+    const roof = hoveredRoof ?? tallestRoof;
+    if (roof) {
+      setTowerRoof(roof, group.position, topSegment, group.scale.y);
+      if (hoveredRoof && tallestRoof) Object.assign(tallestRoof, roof);
     }
+    const detail = isHovered || isSelected ? 1 : projectedDetail(
+      camera, size.height, group.position, Math.max(tower.footprintX, tower.footprintZ)
+    );
+    const reveal = RUNTIME_QUALITY_CONFIG.reducedMotion || settledRef.current ? 1 : riseT;
     const birthGlowAlpha = settledRef.current ? 1 : glowAlphaBirth;
     const nonHoverFocusFactor = focusMode && !isHovered ? focusMixRef.current : 0;
     const focusDim = MathUtils.lerp(1, FOCUS_NON_HOVER_DIM, nonHoverFocusFactor);
@@ -5186,7 +5177,7 @@ function AnimatedHoloTower({
 
     outlineMaterial.opacity = MathUtils.damp(
       outlineMaterial.opacity,
-      MathUtils.clamp(0.72 * focusDim * MathUtils.lerp(1, 1.25, hoverMixRef.current), 0, 1),
+      MathUtils.clamp((0.48 + 0.24 * detail) * focusDim * MathUtils.lerp(1, 1.25, hoverMixRef.current), 0, 1),
       10,
       delta
     );
@@ -5205,7 +5196,7 @@ function AnimatedHoloTower({
     }
     if (crownMat) {
       const crownTarget =
-        CROWN_OPACITY * tower.glowStrength * tower.capGlowBoost * birthGlowAlpha * focusDim * hoverBoost * (isTallest ? 1.06 : 1);
+        CROWN_OPACITY * (0.46 - 0.36 * detail) * tower.glowStrength * tower.capGlowBoost * birthGlowAlpha * focusDim * hoverBoost * (isTallest ? 1.06 : 1);
       crownMat.opacity = MathUtils.damp(crownMat.opacity ?? 0, MathUtils.clamp(crownTarget, 0, 1), 10, delta);
     }
     const loserHazeMat = topLoserHazeRef.current?.material as { opacity?: number; color?: Color } | undefined;
@@ -5260,6 +5251,7 @@ function AnimatedHoloTower({
 
     for (let i = 0; i < segments.length; i++) {
       const core = coreRefs.current[i];
+      if (core) core.userData.reveal = reveal;
       const shell = shellRefs.current[i];
       const edge = edgeRefs.current[i];
       const segBoost = segments[i]?.isTop ? 1.08 : 1;
@@ -5296,7 +5288,7 @@ function AnimatedHoloTower({
         shellMat.color.copy(tempColorA.copy(glowColor).lerp(BTC_ORANGE, hoverMixRef.current * 0.85));
       }
       if (shellMat) {
-        const shellTarget = GLOW_SHELL_OPACITY * tower.glowStrength * segBoost * birthGlowAlpha * focusDim * hoverBoost;
+        const shellTarget = GLOW_SHELL_OPACITY * (0.48 + 0.14 * detail) * tower.glowStrength * segBoost * birthGlowAlpha * focusDim * hoverBoost;
         shellMat.opacity = MathUtils.damp(shellMat.opacity ?? 0, MathUtils.clamp(shellTarget, 0, 1), 10, delta);
       }
 
@@ -5304,7 +5296,7 @@ function AnimatedHoloTower({
         edgeMat.color.copy(tempColorA.copy(BTC_SELL_WARM).lerp(BTC_ORANGE, hoverMixRef.current * 0.95));
       }
       if (edgeMat) {
-        const edgeTarget = GLOW_EDGE_OPACITY * tower.glowStrength * segBoost * birthGlowAlpha * focusDim * hoverBoost;
+        const edgeTarget = GLOW_EDGE_OPACITY * (0.12 + 0.63 * detail) * tower.glowStrength * segBoost * birthGlowAlpha * focusDim * hoverBoost;
         edgeMat.opacity = MathUtils.damp(edgeMat.opacity ?? 0, MathUtils.clamp(edgeTarget, 0, 1), 10, delta);
       }
     }
@@ -5324,7 +5316,7 @@ function AnimatedHoloTower({
               .lerp(BTC_ORANGE, hoverMixRef.current * 0.75)
           );
         }
-        const bandTarget = BAND_OPACITY * tower.glowStrength * birthGlowAlpha * localFade * focusDim * hoverBoost;
+        const bandTarget = BAND_OPACITY * (0.35 + 0.65 * detail) * tower.glowStrength * birthGlowAlpha * localFade * focusDim * hoverBoost;
         mat.opacity = MathUtils.damp(mat.opacity ?? 0, MathUtils.clamp(bandTarget, 0, 1), 10, delta);
       }
     }
@@ -5416,9 +5408,13 @@ function AnimatedHoloTower({
       </mesh>
 
       {segments.map((seg, i) => (
-        <group key={`${tower.sequence}-seg-${seg.id}-${i}`} position={[seg.ox ?? 0, seg.y, seg.oz ?? 0]} scale={[seg.sx, seg.height, seg.sz]}>
+        <group {...SEGMENT_TRANSFORM} key={`${tower.sequence}-seg-${seg.id}-${i}`} position={[seg.ox ?? 0, seg.y, seg.oz ?? 0]} scale={[seg.sx, seg.height, seg.sz]}>
           <mesh
-            userData={{ facadeSeed: tower.sequence % 997 + i * 0.137, facadeHeight: seg.height }}
+            {...SEGMENT_TRANSFORM}
+            userData={{
+              facadeSeed: tower.sequence % 997 + i * 0.137, facadeHeight: seg.height,
+              facadeStyle: facadeStyle('top200', tower.districtId, seg), reveal: 1
+            }}
             castShadow={RUNTIME_QUALITY_CONFIG.shadows}
             receiveShadow={RUNTIME_QUALITY_CONFIG.shadows}
             ref={(el) => {
@@ -5438,6 +5434,7 @@ function AnimatedHoloTower({
             />
           </mesh>
           <lineSegments
+            {...SEGMENT_TRANSFORM}
             scale={[1.004, 1.004, 1.004]}
             geometry={outlineGeometries[i]}
             material={outlineMaterial}
@@ -5445,6 +5442,7 @@ function AnimatedHoloTower({
             frustumCulled={false}
           />
           <mesh
+            {...SEGMENT_TRANSFORM}
             ref={(el) => {
               shellRefs.current[i] = el;
             }}
@@ -5466,6 +5464,7 @@ function AnimatedHoloTower({
             />
           </mesh>
           <mesh
+            {...SEGMENT_TRANSFORM}
             ref={(el) => {
               edgeRefs.current[i] = el;
             }}
@@ -5629,6 +5628,8 @@ function AnimatedHoloTower({
 
       {tower.mode === 'top200' ? (
         <TopCoinLogoDisc
+          top={topSegment}
+          candidates={candidates}
           tower={tower}
           flyoverActive={flyoverActive}
           focusMode={focusMode}
@@ -5912,12 +5913,16 @@ function ScreenSpaceGroundLine({
 }
 
 function CircuitBoardGround({
+  activeTier,
+  tierCount,
   bounds,
   focusMode = false,
   marketPulse = 0,
   introBootAlpha = 1
 }: {
   bounds: SandboxBounds;
+  activeTier: number;
+  tierCount: number;
   focusMode?: boolean;
   marketPulse?: FrameValue;
   introBootAlpha?: FrameValue;
@@ -5955,6 +5960,8 @@ function CircuitBoardGround({
   const innerRingPoints = useMemo(() => buildCircleLinePoints(windRoseRadius * 0.62, 72), [windRoseRadius]);
   const glowUniforms = useMemo(
     () => ({
+      uMark: { value: new Vector3() },
+      uScale: { value: 1 },
       uCenterColor: { value: new Color('#F5D8AE') },
       uRingColor: { value: new Color('#F7931A') },
       uOpacity: { value: 1.02 }
@@ -6005,6 +6012,8 @@ function CircuitBoardGround({
     const r = MathUtils.clamp(smoothGlowRadiusRef.current, 30, boardSize * 0.48);
     if (glowMeshRef.current) {
       glowMeshRef.current.scale.set(r * 2.2 * introScaleRef.current, r * 2.2 * introScaleRef.current, 1);
+      glowUniforms.uScale.value = glowMeshRef.current.scale.x;
+      glowUniforms.uMark.value.set(activeTier, tierCount, 0);
       glowUniforms.uOpacity.value =
         MathUtils.lerp(1.08, 0.8, focusMixRef.current) *
         MathUtils.lerp(1 - MARKET_PULSE_GROUND_OPACITY_BREATH, 1 + MARKET_PULSE_GROUND_OPACITY_BREATH, mood) *
@@ -6210,7 +6219,10 @@ function ParksLayer({
   const crownRef = useRef<ThreeInstancedMesh>(null);
   const trunkWireRef = useRef<ThreeInstancedMesh>(null);
   const crownWireRef = useRef<ThreeInstancedMesh>(null);
-  const crownGlowRef = useRef<ThreeInstancedMesh>(null);
+  const canopy = useMemo(buildCanopy, []);
+  const floor = useMemo(buildGroveFloor, []);
+  useEffect(() => () => { canopy.dispose(); floor.dispose(); }, [canopy, floor]);
+  const groveRef = useRef<ThreeInstancedMesh>(null);
   const fireflyRef = useRef<ThreeInstancedMesh>(null);
   const focusMixRef = useRef(0);
   const treeMatricesDirtyRef = useRef(true);
@@ -6253,16 +6265,24 @@ function ParksLayer({
     const crown = crownRef.current;
     const trunkWire = trunkWireRef.current;
     const crownWire = crownWireRef.current;
-    const crownGlow = crownGlowRef.current;
+    const grove = groveRef.current;
     const firefly = fireflyRef.current;
-    if (!trunk || !crown || !trunkWire || !crownWire || !crownGlow) return;
+    if (!trunk || !crown || !trunkWire || !crownWire || !grove) return;
 
     const count = Math.min(trees.length, Math.max(1, trunk.instanceMatrix.count));
     trunk.count = count;
     crown.count = count;
     trunkWire.count = count;
     crownWire.count = count;
-    crownGlow.count = count;
+    grove.count = parks.length;
+    parks.forEach((park, i) => {
+      posRef.current.set(park.x, TREE_BASE_Y - 0.002, park.z);
+      quatRef.current.setFromAxisAngle(upRef.current, park.yaw);
+      sclRef.current.set(park.w, 1, park.d);
+      matrixRef.current.compose(posRef.current, quatRef.current, sclRef.current);
+      grove.setMatrixAt(i, matrixRef.current);
+      grove.setColorAt(i, crownColorRef.current.set(park.patchColor).lerp(tempColorA.set(park.edgeColor), 0.14));
+    });
     if (firefly) {
       firefly.count = showFireflies
         ? Math.max(1, Math.min(fireflySources.length, Math.max(1, firefly.instanceMatrix.count)))
@@ -6285,7 +6305,7 @@ function ParksLayer({
       scl.set(Math.max(0.05, tree.crownR * 0.28), tree.trunkH, Math.max(0.05, tree.crownR * 0.28));
       matrix.compose(pos, quat, scl);
       trunk.setMatrixAt(i, matrix);
-      trunk.setColorAt(i, trunkColor.set('#ece6dc').lerp(new Color('#fff8ee'), tree.tintMix * 0.35));
+      trunk.setColorAt(i, trunkColor.set('#503c2f').lerp(tempColorA.set('#917558'), tree.tintMix * 0.35));
       scl.set(Math.max(0.05, tree.crownR * 0.29) * 1.04, tree.trunkH * 1.02, Math.max(0.05, tree.crownR * 0.29) * 1.04);
       matrix.compose(pos, quat, scl);
       trunkWire.setMatrixAt(i, matrix);
@@ -6298,10 +6318,6 @@ function ParksLayer({
       scl.set(tree.crownR * 1.06, tree.crownH * 1.03, tree.crownR * 1.06);
       matrix.compose(pos, quat, scl);
       crownWire.setMatrixAt(i, matrix);
-      scl.set(tree.crownR * 1.22, tree.crownH * 1.18, tree.crownR * 1.22);
-      matrix.compose(pos, quat, scl);
-      crownGlow.setMatrixAt(i, matrix);
-      crownGlow.setColorAt(i, crownColor.set('#ffd7a0').lerp(new Color('#f7931a'), 0.25 + tree.tintMix * 0.35));
 
       if (showFireflies && firefly && i < firefly.count) {
         const fireflyTree = trees[fireflySources[i] ?? i] ?? tree;
@@ -6321,13 +6337,13 @@ function ParksLayer({
     crown.instanceMatrix.needsUpdate = true;
     trunkWire.instanceMatrix.needsUpdate = true;
     crownWire.instanceMatrix.needsUpdate = true;
-    crownGlow.instanceMatrix.needsUpdate = true;
+    grove.instanceMatrix.needsUpdate = true;
     if (firefly) firefly.instanceMatrix.needsUpdate = true;
     if (trunk.instanceColor) trunk.instanceColor.needsUpdate = true;
     if (crown.instanceColor) crown.instanceColor.needsUpdate = true;
-    if (crownGlow.instanceColor) crownGlow.instanceColor.needsUpdate = true;
+    if (grove.instanceColor) grove.instanceColor.needsUpdate = true;
     if (firefly?.instanceColor) firefly.instanceColor.needsUpdate = true;
-  }, [fireflySources.length, showFireflies, trees.length]);
+  }, [parks, parks.length, fireflySources.length, showFireflies, trees.length]);
 
   useFrame((_, delta) => {
     focusMixRef.current = MathUtils.damp(focusMixRef.current, focusMode ? 1 : 0, 7.5, delta);
@@ -6338,8 +6354,7 @@ function ParksLayer({
     const crown = crownRef.current;
     const trunkWire = trunkWireRef.current;
     const crownWire = crownWireRef.current;
-    const crownGlow = crownGlowRef.current;
-    if (treeMatricesDirtyRef.current && trunk && crown && trunkWire && crownWire && crownGlow) {
+    if (treeMatricesDirtyRef.current && trunk && crown && trunkWire && crownWire) {
       let hasGrowingTree = false;
       const matrix = matrixRef.current;
       const pos = posRef.current;
@@ -6351,7 +6366,6 @@ function ParksLayer({
       crown.count = count;
       trunkWire.count = count;
       crownWire.count = count;
-      crownGlow.count = count;
       for (let i = 0; i < count; i++) {
         const tree = trees[i];
         if (!tree) continue;
@@ -6387,16 +6401,12 @@ function ParksLayer({
         scl.set(tree.crownR * 1.06 * crownScaleXZ, Math.max(0.0001, crownH * 1.03), tree.crownR * 1.06 * crownScaleXZ);
         matrix.compose(pos, quat, scl);
         crownWire.setMatrixAt(i, matrix);
-        scl.set(tree.crownR * 1.22 * crownScaleXZ, Math.max(0.0001, crownH * 1.18), tree.crownR * 1.22 * crownScaleXZ);
-        matrix.compose(pos, quat, scl);
-        crownGlow.setMatrixAt(i, matrix);
       }
       treeMatricesDirtyRef.current = hasGrowingTree;
       trunk.instanceMatrix.needsUpdate = true;
       crown.instanceMatrix.needsUpdate = true;
       trunkWire.instanceMatrix.needsUpdate = true;
       crownWire.instanceMatrix.needsUpdate = true;
-      crownGlow.instanceMatrix.needsUpdate = true;
     }
 
     const trunkMat = trunkRef.current?.material as { opacity?: number; color?: Color } | undefined;
@@ -6410,11 +6420,11 @@ function ParksLayer({
       if (crownMat.color) crownMat.color.copy(tempColorA.set('#f7f0e5').lerp(tempColorB.set('#d9c7ae'), focusMixRef.current * 0.35));
     }
     const trunkWireMat = trunkWireRef.current?.material as { opacity?: number } | undefined;
-    if (trunkWireMat) trunkWireMat.opacity = MathUtils.damp(trunkWireMat.opacity ?? 0.72, 0.72 * dimScale, 8.5, delta);
+    if (trunkWireMat) trunkWireMat.opacity = MathUtils.damp(trunkWireMat.opacity ?? 0.28, 0.28 * dimScale, 8.5, delta);
     const crownWireMat = crownWireRef.current?.material as { opacity?: number } | undefined;
-    if (crownWireMat) crownWireMat.opacity = MathUtils.damp(crownWireMat.opacity ?? 0.78, 0.78 * dimScale, 8.5, delta);
-    const crownGlowMat = crownGlowRef.current?.material as { opacity?: number } | undefined;
-    if (crownGlowMat) crownGlowMat.opacity = MathUtils.damp(crownGlowMat.opacity ?? 0.16, 0.16 * dimScale, 8.5, delta);
+    if (crownWireMat) crownWireMat.opacity = MathUtils.damp(crownWireMat.opacity ?? 0.24, 0.24 * dimScale, 8.5, delta);
+    const groveMat = groveRef.current?.material as { opacity?: number } | undefined;
+    if (groveMat) groveMat.opacity = MathUtils.damp(groveMat.opacity ?? 0.21, 0.21 * dimScale, 8.5, delta);
     const fireflyMat = fireflyRef.current?.material as { opacity?: number } | undefined;
     if (fireflyMat) {
       const base = RUNTIME_QUALITY_CONFIG.reducedMotion ? 0.13 : 0.2;
@@ -6479,7 +6489,6 @@ function ParksLayer({
       <instancedMesh ref={trunkRef} args={[undefined, undefined, Math.max(1, trees.length)]} renderOrder={2.72} frustumCulled={false}>
         <cylinderGeometry args={[0.08, 0.1, 1, 6]} />
         <meshBasicMaterial
-          vertexColors
           transparent
           opacity={0.96}
           toneMapped={false}
@@ -6491,7 +6500,7 @@ function ParksLayer({
         />
       </instancedMesh>
       <instancedMesh ref={crownRef} args={[undefined, undefined, Math.max(1, trees.length)]} renderOrder={2.75} frustumCulled={false}>
-        <coneGeometry args={[1, 1, 7]} />
+        <primitive object={canopy} attach="geometry" />
         <meshBasicMaterial
           vertexColors
           transparent
@@ -6511,7 +6520,7 @@ function ParksLayer({
           color="#fff3de"
           wireframe
           transparent
-          opacity={0.72}
+          opacity={0.28}
           toneMapped={false}
           depthTest
           depthWrite={false}
@@ -6526,7 +6535,7 @@ function ParksLayer({
           color="#fff5e3"
           wireframe
           transparent
-          opacity={0.78}
+          opacity={0.24}
           toneMapped={false}
           depthTest
           depthWrite={false}
@@ -6535,12 +6544,12 @@ function ParksLayer({
           polygonOffsetUnits={-2}
         />
       </instancedMesh>
-      <instancedMesh ref={crownGlowRef} args={[undefined, undefined, Math.max(1, trees.length)]} renderOrder={2.762} frustumCulled={false}>
-        <coneGeometry args={[1, 1, 7]} />
+      <instancedMesh ref={groveRef} args={[undefined, undefined, Math.max(1, parks.length)]} renderOrder={2.71} frustumCulled={false}>
+        <primitive object={floor} attach="geometry" />
         <meshBasicMaterial
           vertexColors
           transparent
-          opacity={0.16}
+          opacity={0.21}
           toneMapped={false}
           depthTest
           depthWrite={false}
@@ -6627,8 +6636,8 @@ function TraceStrips({
     );
     const clutterFade = MathUtils.lerp(1, 0.86, MathUtils.clamp(readFrameValue(clutter), 0, 1));
     const introAlpha = MathUtils.clamp(readFrameValue(introLifeAlpha), 0, 1);
-    const finalGlowOpacity = glowOpacity * clutterFade * introAlpha;
-    const finalCoreOpacity = coreOpacity * clutterFade * introAlpha;
+    const finalGlowOpacity = glowOpacity * clutterFade * introAlpha * (arterial ? 0.68 : 0.48 - 0.16 * visCurve);
+    const finalCoreOpacity = coreOpacity * clutterFade * introAlpha * (arterial ? 0.94 : 0.86 - 0.24 * visCurve);
     for (let i = 0; i < traces.length; i++) {
       const glow = glowRefs.current[i];
       const core = coreRefs.current[i];
@@ -6690,6 +6699,7 @@ function TraceStrips({
             />
           </mesh>
           <mesh
+            userData={{ street: true }}
             position={[0, 0.0022, 0]}
             renderOrder={arterial ? 4.62 : 4.1}
             ref={(el) => {
@@ -7455,6 +7465,9 @@ const SandboxScene = memo(function SandboxScene({
     heights.sort((a, b) => a - b);
     return percentileFromSorted(heights, 0.75);
   }, [towers]);
+  const hoveredRoof = useMemo(() => hoveredTowerSequence == null ? null : {
+    sequence: hoveredTowerSequence, x: 0, y: 0, z: 0
+  }, [hoveredTowerSequence]);
   const tallestRoof = useMemo(() => tallestTowerSequence == null ? null : {
     sequence: tallestTowerSequence, x: 0, y: 0, z: 0
   }, [tallestTowerSequence]);
@@ -7487,6 +7500,8 @@ const SandboxScene = memo(function SandboxScene({
           : { x: 0, z: 0 },
     [hoveredTower, selectedTower]
   );
+  const candidates = useMemo<Disc[]>(() => [], []);
+  const tierCount = useMemo(() => towers.reduce((count, tower) => Math.max(count, tower.districtId + 1), 0), [towers]);
   const focusMode = hoveredTowerSequence != null;
   const introNetworkAlpha = topFx ? smoothstep01(remapClamped(fx.introLifeAlpha, 0.02, 0.98)) : 1;
   const transitionLoad = MathUtils.clamp(fx.transitionLoad ?? 0, 0, 1);
@@ -7497,12 +7512,12 @@ const SandboxScene = memo(function SandboxScene({
     !progressiveLayers.streets;
   const tracesRender = useMemo(() => {
     if (transitionHideNetwork) return [] as TraceDatum[];
-    return traces;
-  }, [traces, transitionHideNetwork]);
+    return streetSurfaces(towers, traces);
+  }, [towers, towers.length, traces, traces.length, transitionHideNetwork]);
   const arterialTracesRender = useMemo(() => {
     if (transitionHideNetwork) return [] as TraceDatum[];
-    return arterialTraces;
-  }, [arterialTraces, transitionHideNetwork]);
+    return streetSurfaces(towers, arterialTraces);
+  }, [towers, towers.length, arterialTraces, arterialTraces.length, transitionHideNetwork]);
   const trafficRender = useMemo(() => {
     if (transitionHideNetwork || !progressiveLayers.traffic) return [] as TrafficParticleDatum[];
     return trafficParticles;
@@ -7645,6 +7660,8 @@ const SandboxScene = memo(function SandboxScene({
       />
 
       <CircuitBoardGround
+        activeTier={hoveredTower?.districtId ?? -1}
+        tierCount={tierCount}
         bounds={bounds}
         focusMode={focusMode}
         marketPulse={marketMoodTarget}
@@ -7677,18 +7694,21 @@ const SandboxScene = memo(function SandboxScene({
       {layer2Visible && progressiveLayers.birds ? (
         <TopBirdFlock towers={renderedTowers} cityRadius={bounds.radius} introLifeAlpha={motionFx.life} />
       ) : null}
-      <HoverProjectionTracker tower={hoveredTower} onHudUpdate={onHoverHudUpdate} />
+      <DiscLayout candidates={candidates} flying={cameraInteractionLocked} />
+      <HoverProjectionTracker roof={hoveredTower ? hoveredRoof : null} onHudUpdate={onHoverHudUpdate} />
 
       {/* Render band 6: tower bodies and holo layers remain the top visual anchors */}
       <group renderOrder={6}>
         {renderedTowers.map((tower) => (
           <AnimatedHoloTower
+            candidates={candidates}
             key={tower.sequence}
             tower={tower}
             hoveredTowerSequence={hoveredTowerSequence}
             selectedTowerSequence={selectedTowerSequence}
             discFocusAnchorX={discFocusAnchor.x}
             discFocusAnchorZ={discFocusAnchor.z}
+            hoveredRoof={hoveredTowerSequence === tower.sequence ? hoveredRoof : null}
             tallestRoof={tallestTowerSequence === tower.sequence ? tallestRoof : null}
             onHoverTower={requestHoverTower}
             onSelectTower={requestSelectTower}
@@ -7868,6 +7888,7 @@ export function TopCoinsSkylineSandbox({
         mode={mode}
         onModeChange={onModeChange}
         metricPanel={metricPanel}
+        hoveredId={hoveredTower?.symbol}
         onCinematicFlyover={handleCinematicFlyover}
         onExitCinematicFlyover={cancelCinematicFlyover}
         cinematicFlyoverEnabled={cinematicFlyoverEnabled}
