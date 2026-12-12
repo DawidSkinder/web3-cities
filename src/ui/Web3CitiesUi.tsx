@@ -4,6 +4,7 @@ import type { CryptoCityMode } from '../lib/cityMode';
 import type { CityMode } from '../lib/cityMode';
 import { CRYPTO_CITY_PRESETS } from '../data/cryptoCity/presets';
 import type { UiMetricPanel } from './cityMetrics';
+import { CityDataPanel } from './city-data-panel';
 import web3CitiesLogoUrl from '../assets/web3cities_logo_2027.svg';
 
 type HelpKey = 'mouse' | 'keyboard' | null;
@@ -43,6 +44,7 @@ const KEYBOARD_CONTROLS = [
   ['W / S', 'Raise and lower camera and look target'],
   ['A / D', 'Orbit camera horizontally'],
   ['Q / E', 'Zoom in and out'],
+  ['Esc', 'Exit cinematic flyover'],
   ['R', 'Reset camera to automatic orbit mode and clear active tower focus']
 ] as const;
 
@@ -175,6 +177,7 @@ export function Web3CitiesUi({
   onModeChange,
   metricPanel,
   onCinematicFlyover,
+  onExitCinematicFlyover,
   cinematicFlyoverEnabled = true,
   cinematicFlyoverActive = false,
   onResetCamera,
@@ -186,6 +189,7 @@ export function Web3CitiesUi({
   onModeChange?: (nextMode: CityMode) => void;
   metricPanel: UiMetricPanel;
   onCinematicFlyover?: () => void;
+  onExitCinematicFlyover?: () => void;
   cinematicFlyoverEnabled?: boolean;
   cinematicFlyoverActive?: boolean;
   onResetCamera?: () => void;
@@ -214,7 +218,7 @@ export function Web3CitiesUi({
     setHoverPopover(null);
     setPinnedPopover(null);
     setCryptoMenuOpen(false);
-  }, [mode]);
+  }, [mode, cinematicFlyoverActive]);
 
   useEffect(() => {
     if (!pinnedPopover) return;
@@ -332,9 +336,21 @@ export function Web3CitiesUi({
 
   return (
     <div
-      className={`web3-ui ${isMobile ? 'is-mobile' : 'is-desktop'}${isDesktopSafari ? ' is-desktop-safari' : ''}`}
+      className={`web3-ui ${isMobile ? 'is-mobile' : 'is-desktop'}${isDesktopSafari ? ' is-desktop-safari' : ''}${cinematicFlyoverActive ? ' is-flying' : ''}`}
       aria-live="polite"
     >
+      {cinematicFlyoverActive && (
+        <div className="web3-ui__flight" role="group" aria-label="Cinematic flyover">
+          <button type="button" className="web3-ui__help-trigger" autoFocus onClick={onExitCinematicFlyover}
+            aria-label="Exit cinematic flyover" aria-keyshortcuts="Escape">
+            Exit flyover <kbd>Esc</kbd>
+          </button>
+          <button type="button" className="web3-ui__help-trigger web3-ui__help-trigger--icon"
+            title="Restart cinematic flyover" aria-label="Restart cinematic flyover" onClick={onCinematicFlyover}>
+            <RefreshIcon />
+          </button>
+        </div>
+      )}
       <section className="web3-ui__corner web3-ui__corner--top-left">
         <div className="web3-ui__panel web3-ui__panel--brand">
           <div className="web3-ui__brand-header">
@@ -523,9 +539,8 @@ export function Web3CitiesUi({
                 <button
                   type="button"
                   title={cinematicFlyoverEnabled ? 'Cinematic flyover' : 'Cinematic flyover unavailable'}
-                  className={`web3-ui__help-trigger${cinematicFlyoverActive ? ' is-active' : ''}${!cinematicFlyoverEnabled ? ' is-disabled' : ''}`}
-                  aria-label={cinematicFlyoverActive ? 'Restart cinematic flyover' : 'Start cinematic flyover'}
-                  aria-pressed={cinematicFlyoverActive}
+                  className="web3-ui__help-trigger"
+                  aria-label="Start cinematic flyover"
                   disabled={!cinematicFlyoverEnabled}
                   onClick={onCinematicFlyover}
                 >
@@ -579,20 +594,7 @@ export function Web3CitiesUi({
       </section>
 
       <section className="web3-ui__corner web3-ui__corner--bottom-right">
-        {isMobile ? null : (
-          <div className="web3-ui__panel web3-ui__panel--data">
-            <p className="web3-ui__eyebrow">{metricPanel.title}</p>
-            <div className="web3-ui__metrics">
-              {metricPanel.metrics.map((metric) => (
-                <div key={metric.label} className="web3-ui__metric">
-                  <span className="web3-ui__metric-label">{metric.label}</span>
-                  <span className={`web3-ui__metric-value tone-${metric.tone ?? 'default'}`}>{metric.value}</span>
-                </div>
-              ))}
-            </div>
-            <p className="web3-ui__microcopy">{metricPanel.microcopy}</p>
-          </div>
-        )}
+        {!isMobile && <CityDataPanel panel={metricPanel} />}
       </section>
 
       {isMobile && mobileNoticeVisible ? (

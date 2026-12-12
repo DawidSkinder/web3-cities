@@ -1,0 +1,174 @@
+.tower-hud {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 21;
+  visibility: hidden;
+  overflow: hidden;
+}
+
+.tower-hud__label {
+  position: absolute;
+  inset: 0 auto auto 0;
+}
+
+.tower-card {
+  --card-accent: var(--ui-accent-primary);
+  --card-ink: var(--ui-text-primary);
+  --card-light: var(--ui-accent-hover);
+  --card-face: color-mix(in srgb, var(--card-accent) 60%, #201c18);
+  --card-shade: color-mix(in srgb, var(--card-accent) 24%, #100e0c);
+  --card-inset: var(--ui-space-5);
+  --card-plan: 48px;
+  position: relative;
+  width: min(352px, 100vw - 24px);
+  padding: 20px var(--card-inset);
+  color: var(--card-ink);
+  background:
+    radial-gradient(ellipse at 80% 16%, color-mix(in srgb, var(--card-accent) 12%, transparent), transparent 52%),
+    linear-gradient(160deg, rgba(24, 22, 21, 0.99), rgba(11, 11, 12, 0.98));
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--card-accent) 40%, transparent),
+    0 12px 32px rgb(0 0 0 / 40%);
+  border-radius: 16px;
+}
+
+.tower-card__header {
+  position: relative;
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) 108px;
+  min-height: 80px;
+}
+
+.tower-card__title {
+  display: block;
+  font-weight: 600;
+  font-size: 32px;
+  line-height: 40px;
+  overflow-wrap: anywhere;
+}
+
+.tower-card__title--long {
+  font-weight: 600;
+  font-size: 24px;
+  line-height: 32px;
+}
+
+.tower-card__amount {
+  margin-top: 4px;
+  color: var(--card-light);
+  font-weight: 600;
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.tower-card__drawing {
+  position: absolute;
+  right: -12px;
+  width: 128px;
+  color: var(--card-accent);
+}
+
+.tower-card__grid {
+  mask-image: radial-gradient(ellipse 52% 28% at 50% 80%, black, transparent);
+}
+
+.tower-card dl {
+  margin: 20px 0 0;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  column-gap: 8px;
+}
+
+.tower-card dt {
+  color: color-mix(in srgb, var(--card-ink) 68%, transparent);
+  font-weight: 500;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tower-card dd {
+  margin: 4px 0 0;
+  font-weight: 600;
+  font-size: 16px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.tower-card dl.tower-card__plans {
+  grid-template-columns: 1fr 1.08fr;
+  box-shadow: inset 0 1px var(--ui-divider);
+  padding-top: 20px;
+}
+
+.tower-card__plans > div {
+  position: relative;
+  padding-left: calc(var(--card-plan) + 12px);
+  align-self: center;
+}
+
+.tower-card__plans svg {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: var(--card-plan);
+  color: var(--card-accent);
+}
+
+@media (max-width: 372px), (max-height: 680px) {
+  .tower-card {
+    --card-inset: 16px;
+    --card-plan: 40px;
+    padding-block: 16px;
+  }
+
+  .tower-card__header {
+    min-height: 64px;
+    grid-template-columns: minmax(0, 1fr) 88px;
+  }
+
+  .tower-card__drawing {
+    width: 96px;
+    right: -8px;
+  }
+
+  .tower-card__title {
+    font-weight: 600;
+    font-size: 24px;
+    line-height: 32px;
+  }
+
+  .tower-card__title--long {
+    font-weight: 600;
+    font-size: 20px;
+    line-height: 28px;
+  }
+
+  .tower-card dl {
+    margin-top: 16px;
+  }
+
+  .tower-card dl.tower-card__plans {
+    padding-top: 16px;
+  }
+
+  .tower-card__plans > div {
+    padding-left: calc(var(--card-plan) + 8px);
+  }
+}
+
+@media (max-width: 332px) {
+  .tower-card {
+    --card-plan: 32px;
+  }
+}
+
+@media (min-width: 640px) and (max-height: 520px) {
+  .tower-card {
+    --card-plan: 32px;
+    width: min(352px, 50vw - 24px);
+  }
+}

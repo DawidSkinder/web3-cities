@@ -1,7 +1,8 @@
+import { addTowerFacade } from './towerFacade';
 import { createContext, useContext, useLayoutEffect, useMemo, type ReactNode, type RefObject } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import {
-  BoxGeometry, Color, DoubleSide, Group, DynamicDrawUsage, EdgesGeometry, Frustum,
+  AdditiveBlending, BoxGeometry, Color, DoubleSide, Group, DynamicDrawUsage, EdgesGeometry, Frustum,
   InstancedBufferAttribute, InstancedMesh, Matrix4, Vector3,
   type BufferGeometry, type Material, type Mesh, type Object3D
 } from 'three';
@@ -17,7 +18,15 @@ type BatchMaterial = Material & {
   fog?: boolean;
 };
 type Source = { object: Mesh; material: BatchMaterial; dimensions: Vector3; z: number };
-type Batch = { mesh: InstancedMesh; sources: Source[]; capacity: number; group: Object3D; opacity: InstancedBufferAttribute; emissive: InstancedBufferAttribute | null };
+type Batch = {
+  mesh: InstancedMesh;
+  sources: Source[];
+  capacity: number;
+  group: Object3D;
+  opacity: InstancedBufferAttribute;
+  emissive: InstancedBufferAttribute | null;
+  facade: InstancedBufferAttribute | null;
+};
 type Registry = { roots: Set<Object3D>; revision: number };
 // Module-owned CPU templates; batches own and dispose their uploaded clones.
 export const TOWER_BOX_GEOMETRY = new BoxGeometry();
@@ -78,6 +87,9 @@ function createBatch(source: Source, key: string, capacity: number, scene: Objec
     material.emissive!.setRGB(1, 1, 1);
     material.emissiveIntensity = 1;
   }
+  const facade = source.object.userData.facadeSeed != null
+    ? new InstancedBufferAttribute(new Float32Array(capacity * 3), 3).setUsage(DynamicDrawUsage) : null;
+  if (facade) geometry.setAttribute('facade', facade);
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader.replace('#include <common>',
       '#include <common>\nattribute float batchOpacity;\nvarying float vBatchOpacity;'
@@ -91,8 +103,9 @@ function createBatch(source: Source, key: string, capacity: number, scene: Objec
         'vec4 diffuseColor = vec4( diffuse, opacity * vBatchOpacity );');
     if (emissive) shader.fragmentShader = shader.fragmentShader.replace(
       'vec3 totalEmissiveRadiance = emissive;', 'vec3 totalEmissiveRadiance = emissive * vBatchEmissive;');
+    if (facade) addTowerFacade(shader);
   };
-  material.customProgramCacheKey = () => `web3-batch-v1:${Boolean(emissive)}`;
+  material.customProgramCacheKey = () => `web3-batch-v2:${Boolean(emissive)}:${Boolean(facade)}`;
   const mesh = new InstancedMesh(geometry, material, capacity);
   if (source.object.type === 'LineSegments') {
     // Three's instanced renderer supports lines, while InstancedMesh owns the GPU buffers.
@@ -107,7 +120,7 @@ function createBatch(source: Source, key: string, capacity: number, scene: Objec
   const group = new Group();
   scene.add(group);
   group.add(mesh);
-  return { mesh, sources: [], capacity, group, opacity, emissive };
+  return { mesh, sources: [], capacity, group, opacity, emissive, facade };
 }
 
 function disposeBatch(batch: Batch) {
@@ -172,7 +185,7 @@ function BatchRenderer({ registry }: { registry: Registry }) {
         for (let parent = object.parent; parent; parent = parent.parent) {
           if ((parent as Object3D & { isGroup?: boolean }).isGroup) { groupOrder = parent.renderOrder; break; }
         }
-        const key = `${groupOrder}:${object.renderOrder}:${info.key}:${materialKey(material)}`;
+        const key = `${groupOrder}:${object.renderOrder}:${info.key}:${object.userData.facadeSeed != null}:${materialKey(material)}`;
         const list = collected.get(key) ?? [];
         list.push({ object, material, dimensions: info.dimensions, z: 0 });
         collected.set(key, list);
@@ -200,13 +213,16 @@ function BatchRenderer({ registry }: { registry: Registry }) {
     state.frustum.setFromProjectionMatrix(state.projection);
     for (const batch of state.batches.values()) {
       const { mesh, sources } = batch;
-      if ((mesh.material as Material).transparent) {
+      // Addition is order independent when fragments cannot update depth.
+      // Keep stable instance slots for glow layers as the camera moves.
+      const surface = mesh.material as Material;
+      if (surface.transparent && (surface.depthWrite || surface.blending !== AdditiveBlending)) {
         for (const source of sources) source.z = state.position.setFromMatrixPosition(source.object.matrixWorld)
           .applyMatrix4(state.projection).z;
         sources.sort((a, b) => b.z - a.z || a.object.id - b.object.id);
       }
       let index = 0;
-      let matrixDirty = false, colorDirty = false, opacityDirty = false, emissiveDirty = false;
+      let matrixDirty = false, colorDirty = false, opacityDirty = false, emissiveDirty = false, facadeDirty = false;
       for (const source of sources) {
         const { object, material } = source;
         if (material.transparent && material.opacity <= 1e-8) continue;
@@ -225,12 +241,20 @@ function BatchRenderer({ registry }: { registry: Registry }) {
           const intensity = material.emissiveIntensity ?? 1;
           emissiveDirty = writeColor(batch.emissive, index * 3, color, intensity) || emissiveDirty;
         }
+        if (batch.facade) {
+          const { facadeSeed, facadeHeight } = object.userData;
+          const intensity = Math.min(1.3, (material.emissiveIntensity ?? 0) * 20);
+          facadeDirty = writeFloat(batch.facade, index * 3, facadeSeed) || facadeDirty;
+          facadeDirty = writeFloat(batch.facade, index * 3 + 1, facadeHeight) || facadeDirty;
+          facadeDirty = writeFloat(batch.facade, index * 3 + 2, intensity) || facadeDirty;
+        }
         index++;
       }
       mesh.count = index;
       if (matrixDirty) mesh.instanceMatrix.needsUpdate = true;
       if (colorDirty) mesh.instanceColor!.needsUpdate = true;
       if (opacityDirty) batch.opacity.needsUpdate = true;
+      if (facadeDirty && batch.facade) batch.facade.needsUpdate = true;
       if (emissiveDirty && batch.emissive) batch.emissive.needsUpdate = true;
     }
     const auto = scene.matrixWorldAutoUpdate;

@@ -1,4 +1,16 @@
-import { useHoverHudLayout } from './useHoverHudLayout';
+import { createBirdFlock } from './birds';
+import {
+  BIRTH_RISE_MS, FOCUS_GROUND_DIM, FOCUS_NON_HOVER_DIM, GROUND_DECK_Y, GROUND_GRAPHIC_Y, TOWER_VISUAL_MIN_HEIGHT,
+  TRACE_BASE_Y, TREE_BASE_Y, distanceVisibilityCurve, resolveClockNowForEmittedAt
+} from './sceneMetrics';
+import { TallestBeacon, RecordCeremonyLayer, type RecordCeremonyDatum, type TowerRoof } from './TowerMarkers';
+import { ParkWalks } from './ParkWalks';
+import { TrafficParticles } from './TrafficParticles';
+import { buildTowerSegments, towerBands } from './towerSegments';
+import { MountainsBackdrop } from './MountainsBackdrop';
+import { HoverHudOverlay, HoverProjectionTracker, HOVER_HUD_HIDDEN, type HoverHudSnapshot } from './hover-hud';
+import { TowerHoverCard } from '../ui/tower-hover-card/tower-hover-card';
+import { fmtAssetAmount, fmtUsdCompact, getTopCoinTicker } from '../ui/tower-hover-card/data';
 import { SpatialIndex } from './SpatialIndex';
 import { createFrameStore } from './frameStore';
 import { RenderBatches, useRenderBatchGroup, TOWER_BOX_GEOMETRY, TOWER_OUTLINE_GEOMETRY } from './RenderBatches';
@@ -8,17 +20,13 @@ import type { Group, InstancedMesh as ThreeInstancedMesh, Mesh, Texture } from '
 import {
   AdditiveBlending,
   ACESFilmicToneMapping,
-  BackSide,
-  BufferGeometry,
   BoxGeometry,
   CanvasTexture,
   CircleGeometry,
-  ConeGeometry,
   Color,
   DoubleSide,
   EdgesGeometry,
   FrontSide,
-  Float32BufferAttribute,
   IcosahedronGeometry,
   LinearFilter,
   LineBasicMaterial,
@@ -46,12 +54,8 @@ import { isCryptoCityMode } from '../lib/cityMode';
 import type { CityMode } from '../lib/cityMode';
 import { deriveBtcCityMetrics } from '../ui/cityMetrics';
 import { Web3CitiesUi } from '../ui/Web3CitiesUi';
-import {
-  buildCinematicFlyoverPlan,
-  pickCinematicFlyoverTargets,
-  sampleCinematicFlyoverPlan
-} from './cinematicFlyover';
-import type { CinematicFlyoverObstacle, CinematicFlyoverPlan, CinematicFlyoverTarget } from './cinematicFlyover';
+import { pickCinematicFlyoverTargets, type CinematicFlyoverTarget } from './cinematicFlyover';
+import { CityCamera, type CameraDebugSnapshot, type CameraFocusTarget } from './city-camera';
 import { RUNTIME_QUALITY_CONFIG } from './runtimeQuality';
 
 type TowerArchetypeId = 0 | 1 | 2 | 3 | 4 | 5;
@@ -183,17 +187,6 @@ type ParkTreeDatum = {
   tintMix: number;
 };
 
-type TowerSegmentSpec = {
-  id: string;
-  y: number;
-  height: number;
-  sx: number;
-  sz: number;
-  ox?: number;
-  oz?: number;
-  isTop: boolean;
-};
-
 type EmaStats = {
   initialized: boolean;
   meanLogUsd: number;
@@ -228,17 +221,6 @@ type DistrictDatum = {
   tintColor: string;
 };
 
-type RecordCeremonyDatum = {
-  serial: number;
-  active: boolean;
-  towerSequence: number;
-  x: number;
-  z: number;
-  towerHeight: number;
-  startTimeMs: number;
-  durationMs: number;
-};
-
 type HeightDebugSnapshot = {
   sequence: number;
   totalVolume: number;
@@ -262,20 +244,6 @@ type HeightDebugSnapshot = {
   stdLogUsd: number;
   meanI: number;
   stdI: number;
-};
-
-type CameraDebugSnapshot = {
-  camDist: number;
-  visCurve: number;
-};
-
-type HoverHudSnapshot = {
-  visible: boolean;
-  towerSequence: number | null;
-  anchorX: number;
-  anchorY: number;
-  labelX: number;
-  labelY: number;
 };
 
 type AccumState = {
@@ -318,31 +286,13 @@ type AccumState = {
   lastParkSkipReason: string;
 };
 
-type CameraMode = 'auto' | 'user' | 'focus' | 'flyover';
-
-type CameraFocusTarget = {
-  sequence: number;
-  x: number;
-  z: number;
-  height: number;
-};
-
-type OrbitState = {
-  angle: number;
-  distance: number;
-  elevation: number;
-  lookY: number;
-};
-
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 const SPIRAL_STEP = 3.55;
 const MIN_HEIGHT = 4.5;
-const TOWER_VISUAL_MIN_HEIGHT = 2.8;
 const MAX_HEIGHT = 46;
 const HERO_MAX_HEIGHT = 92;
 const HEIGHT_GAMMA = 0.84;
 const TOWER_FOOTPRINT = 1.1;
-const BIRTH_RISE_MS = 900;
 const BIRTH_GLOW_DELAY_MS = 150;
 const BIRTH_GLOW_RAMP_MS = 700;
 const BIRTH_OVERSHOOT = 1.18;
@@ -352,11 +302,10 @@ const BTC_STRICT_ADJACENT_ROADS = true;
 const BTC_ADJACENT_DIST_RATIO = 1.42;
 const BTC_ADJACENT_DIST_PAD = 0.55;
 const TRACE_BIRTH_FADE_MS = 260;
-const TRAFFIC_BIRTH_FADE_MS = 220;
 const GLOW_SHELL_SCALE = 1.022;
 const GLOW_EDGE_SCALE = 1.034;
 const GLOW_SHELL_OPACITY = 0.24;
-const GLOW_EDGE_OPACITY = 0.62;
+const GLOW_EDGE_OPACITY = 0.38;
 const BAND_OPACITY = 0.55;
 const CROWN_OPACITY = 0.68;
 const BTC_ORANGE = new Color('#F7931A');
@@ -435,18 +384,8 @@ const SMALL_HEIGHT_FULL_EFFECT_USD = 400;
 const SMALL_HEIGHT_FADE_OUT_USD = 8_000;
 const SMALL_HEIGHT_MULT_MIN = 0.34;
 const SMALL_HEIGHT_CURVE = 1.15;
-const VIS_NEAR_DIST = 34;
-const VIS_FAR_DIST = 170;
-const FOCUS_NON_HOVER_DIM = 0.22;
-const FOCUS_GROUND_DIM = 0.64;
 const FOCUS_TRACE_DIM = 0.22;
-const FOCUS_TRAFFIC_DIM = 0.24;
 const HOVER_ORANGE_BOOST = 1.22;
-const HOVER_LABEL_WIDTH_PX = 220;
-const HOVER_LABEL_HEIGHT_PX = 122;
-const HOVER_LABEL_OFFSET_Y_PX = 28;
-const HOVER_LABEL_EDGE_PAD_PX = 14;
-const HOVER_LABEL_LERP = 0.22;
 const HOVER_SWITCH_CONFIRM_FRAMES = 3;
 const HOVER_CLEAR_GRACE_MS = 110;
 const TALLEST_BADGE_SIZE_MIN = 0.9;
@@ -502,14 +441,10 @@ const ENABLE_ARTERIALS = true;
 const ENABLE_DISTRICTS = true;
 const ENABLE_PARKS_V2 = true;
 const ENABLE_RECORD_CEREMONY = true;
-const ENABLE_CINEMATIC_BACKDROP = true;
 const ENABLE_FAKE_VIGNETTE = false;
 const ENABLE_DATA_FORM_EXTRAS = true;
 const ENABLE_TOWER_MICRO_BANDS = false;
 const ENABLE_TOWER_TERRACES = false;
-const ENABLE_PARK_HARDSCAPE_DETAILS = false;
-const ENABLE_PARK_FOOTPATH_LINK = false;
-const ENABLE_PARK_PAD = false;
 
 const SHOCKWAVE_POOL_CAP = RUNTIME_QUALITY_CONFIG.reducedMotion ? 16 : 28;
 const RECORD_CEREMONY_POOL_CAP = 8;
@@ -537,41 +472,16 @@ const PARK_CANDIDATE_ATTEMPTS = 28;
 
 const GROUND_GLOW_Y = -0.05;
 const GROUND_SLAB_Y = -0.03;
-const GROUND_DECK_Y = -0.02;
-const GROUND_GRAPHIC_Y = GROUND_DECK_Y + 0.006;
-const TRACE_BASE_Y = GROUND_DECK_Y + 0.012;
 const TRACE_LAYER_STEP_Y = 0.00035;
 const TRAFFIC_BASE_OFFSET_Y = 0.005;
 const TRAFFIC_SOLID_BASE_Y = TRACE_BASE_Y + 0.02;
 const TOWER_GROUND_LIFT_Y = 0.002;
-const PARK_PATCH_Y = GROUND_DECK_Y + 0.0052;
-const TREE_BASE_Y = GROUND_DECK_Y + 0.0108;
 const SHOCKWAVE_Y = GROUND_GRAPHIC_Y + 0.0017;
 const DISTRICT_LOOP_Y = GROUND_GRAPHIC_Y + 0.00135;
 const ARTERY_TRACE_BASE_Y = TRACE_BASE_Y + TRACE_LAYER_STEP_Y * 6 + 0.0015;
 const ARTERY_TRACE_STEP_Y = 0.00045;
 const ARTERY_TRAFFIC_BASE_Y = ARTERY_TRACE_BASE_Y + 0.012;
-const CEREMONY_RING_Y = GROUND_GRAPHIC_Y + 0.0023;
 const TOWER_DETAIL_BAND_Y_EPS = 0.0006;
-const DEBUG_FORCE_TRAFFIC_VIS = false;
-const MAX_TRAFFIC_INSTANCES = 4096;
-const TRAFFIC_PATH_TRIM = 0.9;
-const BTC_MOUNTAIN_SEED = 58_031;
-const BTC_MOUNTAIN_LAYER_FAR_COUNT = 24;
-const BTC_MOUNTAIN_LAYER_MID_COUNT = 18;
-const BTC_MOUNTAIN_LAYER_PEAK_COUNT = 12;
-const BTC_MOUNTAIN_RING_MULT = 4.4;
-const BTC_MOUNTAIN_RING_MIN = 320;
-const BTC_MOUNTAIN_RING_MAX = 520;
-const BTC_MOUNTAIN_METRIC_UPDATE_MS = 1000;
-const BTC_MOUNTAIN_RENDER_ORDER = 1.3;
-const BTC_MOUNTAIN_REVEAL_MID_DELAY_S = 0.34;
-const BTC_MOUNTAIN_REVEAL_PEAK_DELAY_S = 0.66;
-const BTC_MOUNTAIN_REVEAL_LAYER_DUR_S = 1.05;
-const BTC_MOUNTAIN_REVEAL_FALLBACK_S = 0.95;
-const BTC_MOUNTAIN_FAR_OPACITY = 0.78;
-const BTC_MOUNTAIN_MID_OPACITY = 0.84;
-const BTC_MOUNTAIN_PEAK_OPACITY = 0.9;
 const BTC_BIRD_START_TOWER_COUNT = 6;
 const BTC_BIRD_MIN_COUNT = 10;
 const BTC_BIRD_MAX_COUNT = 220;
@@ -597,8 +507,6 @@ const BTC_BIRD_ALTITUDE_DAMP_BASE = 1.6;
 const BTC_BIRD_ALTITUDE_DAMP_LIFT = 2.1;
 const BTC_BIRD_MAX_ALTITUDE_STEP_BASE = 1.15;
 const BTC_BIRD_MAX_ALTITUDE_STEP_LIFT = 1.85;
-const BTC_BIRD_PITCH_SCALE_GAIN = 1.2;
-const BTC_BIRD_OPACITY = 0.24;
 const BTC_BIRD_DEBUG_ROW = true;
 
 const RADIAL_GLOW_VERTEX = `
@@ -626,29 +534,6 @@ void main() {
 }
 `;
 
-const SKY_GRADIENT_VERTEX = `
-varying vec3 vWorldPos;
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorldPos = wp.xyz;
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}
-`;
-
-const SKY_GRADIENT_FRAGMENT = `
-varying vec3 vWorldPos;
-uniform vec3 uTop;
-uniform vec3 uHorizon;
-void main() {
-  float h = clamp((normalize(vWorldPos).y * 0.5) + 0.5, 0.0, 1.0);
-  float t = smoothstep(0.02, 0.82, h);
-  vec3 col = mix(uHorizon, uTop, t);
-  float n = fract(sin(dot(vWorldPos.xz, vec2(12.9898, 78.233))) * 43758.5453);
-  col += (n - 0.5) * 0.004;
-  gl_FragColor = vec4(col, 1.0);
-}
-`;
-
 const VIGNETTE_VERTEX = `
 varying vec2 vUv;
 void main() {
@@ -670,27 +555,9 @@ void main() {
 }
 `;
 
-const desiredPosition = new Vector3();
-const desiredTarget = new Vector3();
-const smoothPosition = new Vector3();
-const smoothTarget = new Vector3();
-const tempDir = new Vector3();
-
-function toCinematicFlyoverObstacle(tower: TowerDatum): CinematicFlyoverObstacle {
-  const radius = Math.max(tower.baseW * 0.52, tower.baseD * 0.52, tower.footprintX * 0.34, tower.footprintZ * 0.34);
-  return {
-    sequence: tower.sequence,
-    x: tower.x,
-    z: tower.z,
-    height: tower.height,
-    radius: Math.max(2.8, radius + 1.6)
-  };
-}
 const tempColorA = new Color();
 const tempColorB = new Color();
 const tempColorC = new Color();
-const hoverProjectWorld = new Vector3();
-const hoverProjectNdc = new Vector3();
 const TOP_DISC_BODY_GEOMETRY = new CircleGeometry(0.72, 40);
 const TOP_DISC_FACE_GEOMETRY = new CircleGeometry(0.58, 40);
 const TOP_DISC_RING_GEOMETRY = new TorusGeometry(0.68, 0.04, 10, 48);
@@ -698,14 +565,6 @@ const topCoinDiscScreenRegistry = new Map<
   number,
   { x: number; y: number; rank: number; updatedAt: number }
 >();
-const HOVER_HUD_HIDDEN: HoverHudSnapshot = {
-  visible: false,
-  towerSequence: null,
-  anchorX: 0,
-  anchorY: 0,
-  labelX: 0,
-  labelY: 0
-};
 
 function clampFinite(value: number, fallback: number, min?: number, max?: number) {
   const safe = Number.isFinite(value) ? value : fallback;
@@ -768,57 +627,10 @@ const compactNumber = new Intl.NumberFormat('en-US', {
   notation: 'compact',
   maximumFractionDigits: 2
 });
-const compactUsd = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  notation: 'compact',
-  maximumFractionDigits: 2
-});
 
 function fmtCompact(v: number) {
   if (!Number.isFinite(v)) return '0';
   return compactNumber.format(Math.max(0, v));
-}
-
-function fmtUsdCompact(v: number) {
-  if (!Number.isFinite(v)) return '$0';
-  return compactUsd.format(Math.max(0, v));
-}
-
-function fmtBtc(v: number) {
-  if (!Number.isFinite(v)) return '0';
-  if (v >= 10) return v.toFixed(2);
-  if (v >= 1) return v.toFixed(3);
-  if (v >= 0.1) return v.toFixed(4);
-  return v.toFixed(5);
-}
-
-const compactAssetAmount = new Intl.NumberFormat('en-US', {
-  notation: 'compact',
-  maximumFractionDigits: 2
-});
-
-function fmtAssetAmount(v: number, ticker: string) {
-  if (!Number.isFinite(v)) return `0 ${ticker}`;
-  if (Math.abs(v) >= 10_000) {
-    return `${compactAssetAmount.format(v)} ${ticker}`;
-  }
-  return `${fmtBtc(v)} ${ticker}`;
-}
-
-function withAlpha(rgb: string, alpha: number) {
-  return `rgba(${rgb},${alpha})`;
-}
-
-function fmtFixed(v: number, digits = 2) {
-  if (!Number.isFinite(v)) return '0';
-  return v.toFixed(digits);
-}
-
-function fmtSignedPct(v: number, digits = 2) {
-  if (!Number.isFinite(v)) return '0.00%';
-  const sign = v > 0 ? '+' : '';
-  return `${sign}${v.toFixed(digits)}%`;
 }
 
 function fmtMmSs(seconds: number) {
@@ -854,15 +666,6 @@ function fmtTopCoinsError(error: string | null) {
     return 'snapshot missing symbols';
   }
   return error;
-}
-
-function getTopCoinTicker(symbol: string | undefined, baseAsset?: string | undefined) {
-  const base = (baseAsset ?? '').trim().toUpperCase();
-  if (base) return base;
-  const raw = (symbol ?? '').trim().toUpperCase();
-  if (!raw) return 'N/A';
-  const stripped = raw.replace(/(USDT|USDC|BUSD|FDUSD|TUSD|USD)$/i, '');
-  return stripped || raw;
 }
 
 function drawRoundedRect(
@@ -912,13 +715,6 @@ function smoothstep01(v: number) {
   return x * x * (3 - 2 * x);
 }
 
-function wrapAngleRad(value: number) {
-  const twoPi = Math.PI * 2;
-  let a = (value + Math.PI) % twoPi;
-  if (a < 0) a += twoPi;
-  return a - Math.PI;
-}
-
 function dampAngleRad(current: number, target: number, lambda: number, delta: number) {
   const diff = Math.atan2(Math.sin(target - current), Math.cos(target - current));
   return current + diff * (1 - Math.exp(-lambda * delta));
@@ -929,12 +725,6 @@ function sigmoid01(v: number) {
   if (v <= -20) return 0;
   if (v >= 20) return 1;
   return 1 / (1 + Math.exp(-v));
-}
-
-function distanceVisibilityCurve(cameraDistance: number) {
-  const t = MathUtils.clamp((cameraDistance - VIS_NEAR_DIST) / Math.max(1, VIS_FAR_DIST - VIS_NEAR_DIST), 0, 1);
-  const s = smoothstep01(t);
-  return MathUtils.clamp(Math.pow(s, 0.82), 0, 1);
 }
 
 function remapClamped(value: number, inMin: number, inMax: number) {
@@ -3190,11 +2980,6 @@ function easeTowards(current: number, target: number, lambda: number, dtSec: num
   return current + (target - current) * t;
 }
 
-function resolveClockNowForEmittedAt(emittedAt: number, perfNowMs: number, wallNowMs: number) {
-  // BTC mode still uses wall-clock timestamps, while Top Coins intro uses animation-clock timestamps.
-  return Number.isFinite(emittedAt) && emittedAt > 1_000_000_000_000 ? wallNowMs : perfNowMs;
-}
-
 function mapTopCoinTowerMetrics({
   pct,
   quoteVolume,
@@ -4409,638 +4194,6 @@ function useTopCoinsSkyline(snapshot: TopCoinsSnapshot | null) {
   };
 }
 
-function MinimalOrbitRig({
-  bounds,
-  focusTarget,
-  onClearFocusTarget,
-  onCameraDebug,
-  flyoverTargets,
-  flyoverObstacles,
-  flyoverSignal = 0,
-  onFlyoverActiveChange,
-  storyBeatUntilMs = 0,
-  cancelFlyoverSignal = 0,
-  resetSignal = 0,
-  zoomInSignal = 0,
-  zoomOutSignal = 0
-}: {
-  bounds: SandboxBounds;
-  focusTarget?: CameraFocusTarget | null;
-  onClearFocusTarget?: () => void;
-  onCameraDebug?: (snapshot: CameraDebugSnapshot) => void;
-  flyoverTargets?: readonly CinematicFlyoverTarget[];
-  flyoverObstacles?: readonly CinematicFlyoverObstacle[];
-  flyoverSignal?: number;
-  onFlyoverActiveChange?: (active: boolean) => void;
-  storyBeatUntilMs?: number;
-  cancelFlyoverSignal?: number;
-  resetSignal?: number;
-  zoomInSignal?: number;
-  zoomOutSignal?: number;
-}) {
-  const { camera, gl } = useThree();
-  const initializedRef = useRef(false);
-  const modeRef = useRef<CameraMode>('auto');
-  const clearFocusTargetRef = useRef(onClearFocusTarget);
-
-  const actualRef = useRef<OrbitState>({ angle: 0, distance: 28, elevation: 12, lookY: 4 });
-  const controlRef = useRef<OrbitState>({ angle: 0, distance: 28, elevation: 12, lookY: 4 });
-  const autoRef = useRef<OrbitState>({ angle: 0, distance: 28, elevation: 12, lookY: 4 });
-
-  const centerActualRef = useRef({ x: 0, z: 0 });
-  const centerTargetRef = useRef({ x: 0, z: 0 });
-  const focusOrbitRef = useRef({
-    sequence: null as number | null,
-    centerX: 0,
-    centerZ: 0,
-    topY: 0,
-    radius: 14,
-    elevation: 16,
-    lookY: 6,
-    angularSpeed: 0.18
-  });
-  const keysRef = useRef<Record<string, boolean>>({});
-  const dragRef = useRef({ dragging: false, pointerId: -1, lastX: 0, lastY: 0 });
-  const debugEmitAtRef = useRef(0);
-  const flyoverPlanRef = useRef<CinematicFlyoverPlan | null>(null);
-  const flyoverElapsedRef = useRef(0);
-  const lastFlyoverSignalRef = useRef(flyoverSignal);
-  const lastCancelFlyoverSignalRef = useRef(cancelFlyoverSignal);
-  const lastZoomInSignalRef = useRef(zoomInSignal);
-  const lastZoomOutSignalRef = useRef(zoomOutSignal);
-  const flyoverActiveChangeRef = useRef(onFlyoverActiveChange);
-  const autoReturnBoostUntilRef = useRef(0);
-
-  useEffect(() => {
-    clearFocusTargetRef.current = onClearFocusTarget;
-  }, [onClearFocusTarget]);
-
-  useEffect(() => {
-    flyoverActiveChangeRef.current = onFlyoverActiveChange;
-  }, [onFlyoverActiveChange]);
-
-  const syncControlFromCurrentView = () => {
-    const control = controlRef.current;
-    const actual = actualRef.current;
-    const px = smoothPosition.lengthSq() > 0 ? smoothPosition.x : camera.position.x;
-    const pz = smoothPosition.lengthSq() > 0 ? smoothPosition.z : camera.position.z;
-    const py = smoothPosition.lengthSq() > 0 ? smoothPosition.y : camera.position.y;
-    const lookY = smoothTarget.lengthSq() > 0 ? smoothTarget.y : 4;
-    const angle = Math.atan2(px, pz);
-    const distance = Math.max(0.001, Math.hypot(px, pz));
-
-    control.angle = angle;
-    control.distance = distance;
-    control.elevation = py;
-    control.lookY = lookY;
-
-    actual.angle = angle;
-    actual.distance = distance;
-    actual.elevation = py;
-    actual.lookY = lookY;
-  };
-
-  const clearFlyoverState = () => {
-    const wasActive = modeRef.current === 'flyover' || flyoverPlanRef.current != null;
-    flyoverPlanRef.current = null;
-    flyoverElapsedRef.current = 0;
-    autoReturnBoostUntilRef.current = 0;
-    if (wasActive) {
-      flyoverActiveChangeRef.current?.(false);
-    }
-  };
-
-  useLayoutEffect(() => {
-    if (initializedRef.current) return;
-
-    const radius = Math.max(18, bounds.radius);
-    const maxY = Math.max(8, bounds.maxY);
-    const autoAngle = 0;
-    const autoDistance = MathUtils.clamp(18 + radius * 1.65 + maxY * 0.55, 24, 170);
-    const autoElevation = MathUtils.clamp(8 + maxY * 0.9 + radius * 0.22, 10, 72);
-    const autoLookY = MathUtils.clamp(1.5 + maxY * 0.45, 2, 30);
-
-    const auto = autoRef.current;
-    auto.angle = autoAngle;
-    auto.distance = autoDistance;
-    auto.elevation = autoElevation;
-    auto.lookY = autoLookY;
-
-    const control = controlRef.current;
-    control.angle = autoAngle;
-    control.distance = autoDistance;
-    control.elevation = autoElevation;
-    control.lookY = autoLookY;
-
-    const actual = actualRef.current;
-    actual.angle = autoAngle;
-    actual.distance = autoDistance;
-    actual.elevation = autoElevation;
-    actual.lookY = autoLookY;
-
-    centerActualRef.current.x = 0;
-    centerActualRef.current.z = 0;
-    centerTargetRef.current.x = 0;
-    centerTargetRef.current.z = 0;
-
-    tempDir.set(Math.sin(autoAngle), 0, Math.cos(autoAngle));
-    desiredPosition.copy(tempDir).multiplyScalar(autoDistance);
-    desiredPosition.y = autoElevation;
-    desiredTarget.set(0, autoLookY, 0);
-    smoothPosition.copy(desiredPosition);
-    smoothTarget.copy(desiredTarget);
-    camera.position.copy(smoothPosition);
-    camera.lookAt(smoothTarget);
-    initializedRef.current = true;
-  }, [bounds.maxY, bounds.radius, camera]);
-
-  useEffect(() => {
-    const canvas = gl.domElement;
-
-    const markUserInteraction = () => {
-      if (modeRef.current === 'flyover') {
-        clearFlyoverState();
-        syncControlFromCurrentView();
-      }
-      if (modeRef.current === 'focus') {
-        onClearFocusTarget?.();
-        syncControlFromCurrentView();
-      }
-      modeRef.current = 'user';
-    };
-
-    const onPointerDown = (event: PointerEvent) => {
-      if (event.button !== 0) return;
-      dragRef.current.dragging = true;
-      dragRef.current.pointerId = event.pointerId;
-      dragRef.current.lastX = event.clientX;
-      dragRef.current.lastY = event.clientY;
-      canvas.setPointerCapture?.(event.pointerId);
-    };
-
-    const onPointerMove = (event: PointerEvent) => {
-      const drag = dragRef.current;
-      if (!drag.dragging || drag.pointerId !== event.pointerId) return;
-      const movedEnough = Math.abs(event.clientX - drag.lastX) > 1 || Math.abs(event.clientY - drag.lastY) > 1;
-      if (movedEnough && (modeRef.current === 'focus' || modeRef.current === 'flyover')) {
-        markUserInteraction();
-      }
-      const dx = event.clientX - drag.lastX;
-      const dy = event.clientY - drag.lastY;
-      drag.lastX = event.clientX;
-      drag.lastY = event.clientY;
-      const control = controlRef.current;
-      const precision = keysRef.current.ShiftLeft || keysRef.current.ShiftRight ? 0.45 : 1;
-      control.angle = control.angle - dx * 0.0042 * precision;
-      control.elevation += dy * -0.035 * precision;
-      control.lookY += dy * -0.016 * precision;
-      markUserInteraction();
-      event.preventDefault();
-    };
-
-    const onPointerUp = (event: PointerEvent) => {
-      if (dragRef.current.pointerId !== event.pointerId) return;
-      dragRef.current.dragging = false;
-      dragRef.current.pointerId = -1;
-      canvas.releasePointerCapture?.(event.pointerId);
-    };
-
-    const onWheel = (event: WheelEvent) => {
-      if (modeRef.current === 'focus' || modeRef.current === 'flyover') {
-        markUserInteraction();
-      }
-      const control = controlRef.current;
-      const precision = keysRef.current.ShiftLeft || keysRef.current.ShiftRight ? 0.55 : 1;
-      control.distance += event.deltaY * 0.016 * precision;
-      markUserInteraction();
-      event.preventDefault();
-    };
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      keysRef.current[event.code] = true;
-      if (event.code === 'KeyR') {
-        clearFlyoverState();
-        syncControlFromCurrentView();
-        modeRef.current = 'auto';
-        clearFocusTargetRef.current?.();
-        event.preventDefault();
-        return;
-      }
-      if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'].includes(event.code)) {
-        markUserInteraction();
-        event.preventDefault();
-      }
-    };
-
-    const onKeyUp = (event: KeyboardEvent) => {
-      keysRef.current[event.code] = false;
-    };
-
-    canvas.addEventListener('pointerdown', onPointerDown);
-    canvas.addEventListener('pointermove', onPointerMove);
-    canvas.addEventListener('pointerup', onPointerUp);
-    canvas.addEventListener('pointercancel', onPointerUp);
-    canvas.addEventListener('pointerleave', onPointerUp);
-    canvas.addEventListener('wheel', onWheel, { passive: false });
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-
-    return () => {
-      canvas.removeEventListener('pointerdown', onPointerDown);
-      canvas.removeEventListener('pointermove', onPointerMove);
-      canvas.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('pointercancel', onPointerUp);
-      canvas.removeEventListener('pointerleave', onPointerUp);
-      canvas.removeEventListener('wheel', onWheel);
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
-  }, [camera, gl, onClearFocusTarget]);
-
-  useEffect(() => {
-    if (!focusTarget) return;
-    if (modeRef.current === 'flyover') return;
-    const focus = focusOrbitRef.current;
-    focus.sequence = focusTarget.sequence;
-    focus.centerX = focusTarget.x;
-    focus.centerZ = focusTarget.z;
-    focus.topY = focusTarget.height;
-    focus.radius = MathUtils.clamp(6.5 + focusTarget.height * 0.34 + bounds.radius * 0.018, 7.5, 42);
-    focus.elevation = MathUtils.clamp(focusTarget.height + Math.max(6, focusTarget.height * 0.38), 9, 86);
-    focus.lookY = Math.max(1.2, focusTarget.height * 0.5 + 0.2);
-    focus.angularSpeed =
-      (RUNTIME_QUALITY_CONFIG.reducedMotion ? 0.11 : 0.18) * Math.max(0.65, RUNTIME_QUALITY_CONFIG.cameraOrbitSpeedScale);
-
-    const px = smoothPosition.lengthSq() > 0 ? smoothPosition.x : camera.position.x;
-    const pz = smoothPosition.lengthSq() > 0 ? smoothPosition.z : camera.position.z;
-    const dx = px - focus.centerX;
-    const dz = pz - focus.centerZ;
-
-    const control = controlRef.current;
-    control.angle = Math.atan2(dx, dz);
-    control.distance = Math.max(8, Math.hypot(dx, dz));
-    control.elevation = smoothPosition.lengthSq() > 0 ? smoothPosition.y : camera.position.y;
-    control.lookY = smoothTarget.lengthSq() > 0 ? smoothTarget.y : focus.lookY;
-
-    centerTargetRef.current.x = focus.centerX;
-    centerTargetRef.current.z = focus.centerZ;
-    modeRef.current = 'focus';
-  }, [bounds.radius, camera, focusTarget]);
-
-  useEffect(() => {
-    if (resetSignal <= 0) return;
-    clearFlyoverState();
-    syncControlFromCurrentView();
-    modeRef.current = 'auto';
-    clearFocusTargetRef.current?.();
-  }, [resetSignal]);
-
-  useEffect(() => {
-    const flyoverDelta = Math.max(0, flyoverSignal - lastFlyoverSignalRef.current);
-    lastFlyoverSignalRef.current = flyoverSignal;
-    if (flyoverDelta <= 0 || !flyoverTargets || flyoverTargets.length === 0) return;
-
-    clearFocusTargetRef.current?.();
-    const startPosition = smoothPosition.lengthSq() > 0 ? smoothPosition : camera.position;
-    const startTarget = smoothTarget.lengthSq() > 0 ? smoothTarget : desiredTarget.set(0, 4, 0);
-    const plan = buildCinematicFlyoverPlan({
-      targets: flyoverTargets,
-      obstacles: flyoverObstacles,
-      startPosition,
-      startTarget,
-      boundsRadius: bounds.radius,
-      maxY: bounds.maxY,
-      reducedMotion: RUNTIME_QUALITY_CONFIG.reducedMotion,
-      sceneKind: 'crypto'
-    });
-
-    if (!plan) return;
-
-    flyoverPlanRef.current = plan;
-    flyoverElapsedRef.current = 0;
-    autoReturnBoostUntilRef.current = 0;
-    modeRef.current = 'flyover';
-    flyoverActiveChangeRef.current?.(true);
-  }, [bounds.maxY, bounds.radius, camera, flyoverObstacles, flyoverSignal, flyoverTargets]);
-
-  useEffect(() => {
-    const cancelDelta = Math.max(0, cancelFlyoverSignal - lastCancelFlyoverSignalRef.current);
-    lastCancelFlyoverSignalRef.current = cancelFlyoverSignal;
-    if (cancelDelta <= 0 || modeRef.current !== 'flyover') return;
-
-    clearFlyoverState();
-    syncControlFromCurrentView();
-    modeRef.current = 'user';
-  }, [cancelFlyoverSignal]);
-
-  useEffect(() => {
-    const zoomInDelta = Math.max(0, zoomInSignal - lastZoomInSignalRef.current);
-    const zoomOutDelta = Math.max(0, zoomOutSignal - lastZoomOutSignalRef.current);
-    lastZoomInSignalRef.current = zoomInSignal;
-    lastZoomOutSignalRef.current = zoomOutSignal;
-    if (zoomInDelta <= 0 && zoomOutDelta <= 0) return;
-
-    const control = controlRef.current;
-    const px = smoothPosition.lengthSq() > 0 ? smoothPosition.x : camera.position.x;
-    const pz = smoothPosition.lengthSq() > 0 ? smoothPosition.z : camera.position.z;
-    control.angle = Math.atan2(px, pz);
-    control.distance = Math.max(0.001, Math.hypot(px, pz));
-    control.elevation = smoothPosition.lengthSq() > 0 ? smoothPosition.y : camera.position.y;
-    control.lookY = smoothTarget.lengthSq() > 0 ? smoothTarget.y : 4;
-
-    clearFlyoverState();
-    if (focusTarget) {
-      clearFocusTargetRef.current?.();
-    }
-    modeRef.current = 'user';
-
-    if (zoomInDelta > 0) {
-      control.distance -= 8 * zoomInDelta;
-    }
-    if (zoomOutDelta > 0) {
-      control.distance += 8 * zoomOutDelta;
-    }
-  }, [camera, focusTarget, zoomInSignal, zoomOutSignal]);
-
-  useFrame(({ clock }, delta) => {
-    const t = clock.getElapsedTime();
-    const storyBeatActive = storyBeatUntilMs > Date.now();
-    const radius = Math.max(18, bounds.radius);
-    const maxY = Math.max(8, bounds.maxY);
-    const orbitScale = RUNTIME_QUALITY_CONFIG.cameraOrbitSpeedScale;
-    const driftScale = RUNTIME_QUALITY_CONFIG.cameraDriftScale;
-    const storyOrbitMul = storyBeatActive ? 0.62 : 1;
-
-    const auto = autoRef.current;
-    auto.angle = wrapAngleRad(t * 0.18 * orbitScale * storyOrbitMul + Math.sin(t * 0.1 * orbitScale) * (0.06 * driftScale));
-    auto.distance = MathUtils.clamp(18 + radius * 1.65 + maxY * 0.55 + (storyBeatActive ? 8 : 0), 24, 170);
-    auto.elevation = MathUtils.clamp(8 + maxY * 0.9 + radius * 0.22 + (storyBeatActive ? 2.2 : 0), 10, 72);
-    auto.lookY = MathUtils.clamp(1.5 + maxY * 0.45, 2, 30);
-
-    const keys = keysRef.current;
-    const anyMovementKey = keys.KeyW || keys.KeyA || keys.KeyS || keys.KeyD || keys.KeyQ || keys.KeyE;
-    if (anyMovementKey) {
-      if (modeRef.current === 'flyover') {
-        clearFlyoverState();
-        syncControlFromCurrentView();
-      }
-      modeRef.current = 'user';
-      if (focusTarget) onClearFocusTarget?.();
-    }
-
-    const control = controlRef.current;
-    const actual = actualRef.current;
-    if (!initializedRef.current) {
-      initializedRef.current = true;
-      control.angle = auto.angle;
-      control.distance = auto.distance;
-      control.elevation = auto.elevation;
-      control.lookY = auto.lookY;
-      actual.angle = auto.angle;
-      actual.distance = auto.distance;
-      actual.elevation = auto.elevation;
-      actual.lookY = auto.lookY;
-      smoothPosition.set(0, 0, 0);
-      smoothTarget.set(0, 0, 0);
-    }
-
-    if (modeRef.current === 'flyover') {
-      const plan = flyoverPlanRef.current;
-      if (!plan) {
-        clearFlyoverState();
-        syncControlFromCurrentView();
-        modeRef.current = 'auto';
-      } else {
-        flyoverElapsedRef.current += delta;
-        const sample = sampleCinematicFlyoverPlan(plan, flyoverElapsedRef.current, desiredPosition, desiredTarget);
-        const targetBlend = 1 - Math.exp(-5.5 * delta);
-        smoothPosition.copy(desiredPosition);
-        const currentTargetDx = smoothTarget.x - smoothPosition.x;
-        const currentTargetDz = smoothTarget.z - smoothPosition.z;
-        const desiredTargetDx = desiredTarget.x - smoothPosition.x;
-        const desiredTargetDz = desiredTarget.z - smoothPosition.z;
-        const currentTargetDistance = Math.max(12, Math.hypot(currentTargetDx, currentTargetDz));
-        const desiredTargetDistance = Math.max(12, Math.hypot(desiredTargetDx, desiredTargetDz));
-        const currentTargetAngle =
-          currentTargetDistance > 0.001 ? Math.atan2(currentTargetDx, currentTargetDz) : Math.atan2(desiredTargetDx, desiredTargetDz);
-        const desiredTargetAngle = Math.atan2(desiredTargetDx, desiredTargetDz);
-        let targetAngleDelta = desiredTargetAngle - currentTargetAngle;
-        while (targetAngleDelta > Math.PI) targetAngleDelta -= Math.PI * 2;
-        while (targetAngleDelta < -Math.PI) targetAngleDelta += Math.PI * 2;
-        const nextTargetAngle = currentTargetAngle + targetAngleDelta * targetBlend;
-        const nextTargetDistance = MathUtils.lerp(currentTargetDistance, desiredTargetDistance, targetBlend);
-        smoothTarget.x = smoothPosition.x + Math.sin(nextTargetAngle) * nextTargetDistance;
-        smoothTarget.z = smoothPosition.z + Math.cos(nextTargetAngle) * nextTargetDistance;
-        smoothTarget.y = MathUtils.lerp(smoothTarget.y, desiredTarget.y, targetBlend);
-        camera.position.copy(smoothPosition);
-        camera.lookAt(smoothTarget);
-
-        if (sample.complete) {
-          smoothPosition.copy(desiredPosition);
-          smoothTarget.copy(desiredTarget);
-          camera.position.copy(smoothPosition);
-          camera.lookAt(smoothTarget);
-          clearFlyoverState();
-          syncControlFromCurrentView();
-          modeRef.current = 'auto';
-          autoReturnBoostUntilRef.current = performance.now() + 2200;
-        }
-
-        if (onCameraDebug) {
-          const nowMs = performance.now();
-          if (nowMs - debugEmitAtRef.current > 160) {
-            debugEmitAtRef.current = nowMs;
-            const camDist = camera.position.length();
-            onCameraDebug({
-              camDist,
-              visCurve: distanceVisibilityCurve(camDist)
-            });
-          }
-        }
-
-        return;
-      }
-    }
-
-    if (modeRef.current === 'auto') {
-      centerTargetRef.current.x = 0;
-      centerTargetRef.current.z = 0;
-      control.angle = auto.angle;
-      control.distance = auto.distance;
-      control.elevation = auto.elevation;
-      control.lookY = auto.lookY;
-    }
-
-    if (modeRef.current === 'focus') {
-      const focus = focusOrbitRef.current;
-      centerTargetRef.current.x = focus.centerX;
-      centerTargetRef.current.z = focus.centerZ;
-      control.angle += delta * focus.angularSpeed;
-      control.distance = MathUtils.damp(control.distance, focus.radius, 2.2, delta);
-      control.elevation = MathUtils.damp(control.elevation, focus.elevation, 2.3, delta);
-      control.lookY = MathUtils.damp(control.lookY, focus.lookY, 2.3, delta);
-    }
-
-    if (modeRef.current === 'user') {
-      centerTargetRef.current.x = 0;
-      centerTargetRef.current.z = 0;
-      const precision = keys.ShiftLeft || keys.ShiftRight ? 0.45 : 1;
-      const orbitSpeed = 0.95 * precision * Math.max(0.7, orbitScale);
-      const tiltSpeed = 7 * precision;
-      const zoomSpeed = 12 * precision;
-      if (keys.KeyA) control.angle += delta * orbitSpeed;
-      if (keys.KeyD) control.angle -= delta * orbitSpeed;
-      if (keys.KeyW) {
-        control.elevation += delta * tiltSpeed;
-        control.lookY += delta * tiltSpeed * 0.68;
-      }
-      if (keys.KeyS) {
-        control.elevation -= delta * tiltSpeed;
-        control.lookY -= delta * tiltSpeed * 0.68;
-      }
-      if (keys.KeyQ) control.distance -= delta * zoomSpeed;
-      if (keys.KeyE) control.distance += delta * zoomSpeed;
-    }
-
-    control.angle = wrapAngleRad(control.angle);
-
-    if (modeRef.current === 'focus') {
-      const focus = focusOrbitRef.current;
-      control.distance = MathUtils.clamp(control.distance, 6, 72);
-      control.elevation = MathUtils.clamp(control.elevation, focus.topY + 3.5, focus.topY + 96);
-      control.lookY = MathUtils.clamp(control.lookY, Math.max(1, focus.topY * 0.25), focus.topY + 26);
-    } else {
-      control.distance = MathUtils.clamp(control.distance, 8, Math.max(34, radius * 3 + 24));
-      control.elevation = MathUtils.clamp(control.elevation, 4, Math.max(18, maxY + radius * 0.45 + 10));
-      control.lookY = MathUtils.clamp(control.lookY, 0.8, Math.max(26, maxY + 8));
-    }
-
-    const autoReturnBoostActive = modeRef.current === 'auto' && performance.now() < autoReturnBoostUntilRef.current;
-    const orbitDamp = modeRef.current === 'auto' ? (autoReturnBoostActive ? 4.2 : 1.6) : modeRef.current === 'focus' ? 2.4 : 2.2;
-    const radiusDamp = modeRef.current === 'auto' ? (autoReturnBoostActive ? 4 : 1.5) : modeRef.current === 'focus' ? 2.3 : 2.1;
-    const verticalDamp = modeRef.current === 'auto' ? (autoReturnBoostActive ? 3.9 : 1.45) : modeRef.current === 'focus' ? 2.2 : 2.0;
-    const lookDamp = modeRef.current === 'auto' ? (autoReturnBoostActive ? 3.8 : 1.4) : modeRef.current === 'focus' ? 2.25 : 1.9;
-    actual.angle = dampAngleRad(actual.angle, control.angle, orbitDamp, delta);
-    actual.distance = MathUtils.damp(actual.distance, control.distance, radiusDamp, delta);
-    actual.elevation = MathUtils.damp(actual.elevation, control.elevation, verticalDamp, delta);
-    actual.lookY = MathUtils.damp(actual.lookY, control.lookY, lookDamp, delta);
-    actual.angle = wrapAngleRad(actual.angle);
-
-    centerActualRef.current.x = MathUtils.damp(centerActualRef.current.x, centerTargetRef.current.x, 2.4, delta);
-    centerActualRef.current.z = MathUtils.damp(centerActualRef.current.z, centerTargetRef.current.z, 2.4, delta);
-
-    tempDir.set(Math.sin(actual.angle), 0, Math.cos(actual.angle));
-    desiredPosition.copy(tempDir).multiplyScalar(actual.distance);
-    desiredPosition.x += centerActualRef.current.x;
-    desiredPosition.z += centerActualRef.current.z;
-    desiredPosition.y = actual.elevation;
-    desiredTarget.set(centerActualRef.current.x, actual.lookY, centerActualRef.current.z);
-
-    if (smoothPosition.lengthSq() === 0 && smoothTarget.lengthSq() === 0) {
-      smoothPosition.copy(desiredPosition);
-      smoothTarget.copy(desiredTarget);
-    }
-
-    const autoPositionDamp = autoReturnBoostActive ? 4.8 : 1.8;
-    const autoTargetDamp = autoReturnBoostActive ? 4.4 : 1.75;
-    smoothPosition.x = MathUtils.damp(smoothPosition.x, desiredPosition.x, modeRef.current === 'auto' ? autoPositionDamp : 2.4, delta);
-    smoothPosition.y = MathUtils.damp(smoothPosition.y, desiredPosition.y, modeRef.current === 'auto' ? autoPositionDamp : 2.4, delta);
-    smoothPosition.z = MathUtils.damp(smoothPosition.z, desiredPosition.z, modeRef.current === 'auto' ? autoPositionDamp : 2.4, delta);
-
-    smoothTarget.x = MathUtils.damp(smoothTarget.x, desiredTarget.x, modeRef.current === 'auto' ? autoTargetDamp : 2.2, delta);
-    smoothTarget.y = MathUtils.damp(smoothTarget.y, desiredTarget.y, modeRef.current === 'auto' ? autoTargetDamp : 2.2, delta);
-    smoothTarget.z = MathUtils.damp(smoothTarget.z, desiredTarget.z, modeRef.current === 'auto' ? autoTargetDamp : 2.2, delta);
-
-    camera.position.copy(smoothPosition);
-    camera.lookAt(smoothTarget);
-
-    if (onCameraDebug) {
-      const nowMs = performance.now();
-      if (nowMs - debugEmitAtRef.current > 160) {
-        debugEmitAtRef.current = nowMs;
-        const camDist = camera.position.length();
-        onCameraDebug({
-          camDist,
-          visCurve: distanceVisibilityCurve(camDist)
-        });
-      }
-    }
-  });
-
-  return null;
-}
-
-function buildTowerSegments(tower: TowerDatum): TowerSegmentSpec[] {
-  const h = Math.max(TOWER_VISUAL_MIN_HEIGHT, tower.height);
-  const fx = tower.footprintX;
-  const fz = tower.footprintZ;
-  const taperAmt = MathUtils.clamp(tower.taper, 0, 0.22);
-  const segments: TowerSegmentSpec[] = [];
-  let cursor = 0;
-
-  const pushSegment = (id: string, segH: number, sx: number, sz: number) => {
-    const height = Math.max(0.12, segH);
-    segments.push({
-      id,
-      y: cursor + height * 0.5,
-      height,
-      sx: Math.max(0.14, sx),
-      sz: Math.max(0.14, sz),
-      isTop: false
-    });
-    cursor += height;
-  };
-
-  if (tower.archetypeId === 0) {
-    pushSegment('shaft', h, fx, fz);
-  } else if (tower.archetypeId === 1) {
-    const podiumH = MathUtils.clamp(h * tower.podiumRatio, 0.35, h * 0.28);
-    const shaftH = Math.max(0.4, h - podiumH);
-    pushSegment('podium', podiumH, fx * 1.18, fz * 1.18);
-    pushSegment('shaft', shaftH, fx * (0.84 - taperAmt * 0.25), fz * (0.84 - taperAmt * 0.25));
-  } else if (tower.archetypeId === 2) {
-    const h1 = h * 0.42;
-    const h2 = h * 0.34;
-    const h3 = Math.max(0.35, h - h1 - h2);
-    pushSegment('taper-a', h1, fx, fz);
-    pushSegment('taper-b', h2, fx * (1 - taperAmt * 0.55), fz * (1 - taperAmt * 0.55));
-    pushSegment('taper-c', h3, fx * (1 - taperAmt), fz * (1 - taperAmt));
-  } else if (tower.archetypeId === 3) {
-    const h1 = Math.max(0.34, h * 0.26);
-    const h2 = Math.max(0.34, h * 0.28);
-    const h3 = Math.max(0.34, h * 0.24);
-    const h4 = Math.max(0.34, h - h1 - h2 - h3);
-    pushSegment('setback-base', h1, fx * 1.16, fz * 1.16);
-    pushSegment('setback-low', h2, fx * 0.98, fz * 0.98);
-    pushSegment('setback-mid', h3, fx * (0.84 - taperAmt * 0.28), fz * (0.84 - taperAmt * 0.28));
-    pushSegment('setback-top', h4, fx * (0.72 - taperAmt * 0.45), fz * (0.72 - taperAmt * 0.45));
-  } else if (tower.archetypeId === 4) {
-    const crownH = MathUtils.clamp(h * tower.crownRatio, 0.35, h * 0.18);
-    const shaftH = Math.max(0.6, h - crownH);
-    const lowerH = shaftH * 0.62;
-    const upperH = Math.max(0.4, shaftH - lowerH);
-    pushSegment('crown-lower', lowerH, fx * 1.02, fz * 1.02);
-    pushSegment('crown-upper', upperH, fx * (0.86 - taperAmt * 0.35), fz * (0.86 - taperAmt * 0.35));
-    pushSegment('crown-cap', crownH * 0.74, fx * (0.68 - taperAmt * 0.16), fz * (0.68 - taperAmt * 0.16));
-    pushSegment('crown-lantern', Math.max(0.18, crownH * 0.26), fx * 0.36, fz * 0.36);
-  } else {
-    const podiumH = MathUtils.clamp(h * (tower.podiumRatio * 0.8), 0.28, h * 0.16);
-    const shaftH = Math.max(0.8, h * 0.74);
-    const spireBaseH = Math.max(0.26, h * 0.08);
-    const spireH = Math.max(0.24, h - podiumH - shaftH - spireBaseH);
-    pushSegment('spire-podium', podiumH, fx * 1.12, fz * 1.12);
-    pushSegment('spire-shaft', shaftH, fx * (0.78 - taperAmt * 0.24), fz * (0.78 - taperAmt * 0.24));
-    pushSegment('spire-base', spireBaseH, fx * 0.46, fz * 0.46);
-    pushSegment('spire-tip', spireH, fx * 0.18, fz * 0.18);
-  }
-
-  if (segments.length > 0) {
-    segments[segments.length - 1].isTop = true;
-  }
-
-  return segments;
-}
-
 function TallestCryptoDecals({
   tower,
   preset,
@@ -5114,102 +4267,6 @@ function TallestCryptoDecals({
           </mesh>
         </group>
       ))}
-    </group>
-  );
-}
-
-function TallestBeacon({
-  tower,
-  preset,
-  sceneMaxY,
-  focusMode,
-  isHovered
-}: {
-  tower: TowerDatum;
-  preset: CryptoCityPreset;
-  sceneMaxY: number;
-  focusMode: boolean;
-  isHovered: boolean;
-}) {
-  const beamOuterRef = useRef<Mesh>(null);
-  const beamInnerRef = useRef<Mesh>(null);
-  const topHaloRef = useRef<Mesh>(null);
-  const hoverMixRef = useRef(0);
-
-  const beamLength = Math.max(12, Math.min(52, sceneMaxY * 0.78 + 6));
-  const beamCenterY = tower.height + 0.9 + beamLength * 0.5;
-
-  useFrame(({ clock }, delta) => {
-    hoverMixRef.current = MathUtils.damp(hoverMixRef.current, isHovered ? 1 : 0, 9, delta);
-    const pulse = 0.85 + Math.sin(clock.getElapsedTime() * 1.8 + tower.sequence * 0.07) * 0.05;
-    const dimScale = MathUtils.lerp(1, FOCUS_NON_HOVER_DIM, focusMode && !isHovered ? 1 : 0);
-    const hoverBoost = MathUtils.lerp(1, 1.35, hoverMixRef.current);
-
-    const outerMat = beamOuterRef.current?.material as { opacity?: number } | undefined;
-    if (outerMat) outerMat.opacity = MathUtils.damp(outerMat.opacity ?? 0.16, 0.16 * pulse * dimScale * hoverBoost, 9, delta);
-    const innerMat = beamInnerRef.current?.material as { opacity?: number } | undefined;
-    if (innerMat) innerMat.opacity = MathUtils.damp(innerMat.opacity ?? 0.28, 0.28 * pulse * dimScale * hoverBoost, 9, delta);
-    const haloMat = topHaloRef.current?.material as { opacity?: number } | undefined;
-    if (haloMat) haloMat.opacity = MathUtils.damp(haloMat.opacity ?? 0.34, 0.34 * dimScale * hoverBoost, 9, delta);
-
-    if (topHaloRef.current) {
-      const s = MathUtils.lerp(1.0, 1.16, 0.5 + 0.5 * Math.sin(clock.getElapsedTime() * 1.35 + tower.sequence * 0.11));
-      topHaloRef.current.scale.set(s, 1, s);
-    }
-  });
-
-  return (
-    <group position={[tower.x, 0, tower.z]} renderOrder={6.7}>
-      <mesh ref={beamOuterRef} position={[0, beamCenterY, 0]} renderOrder={6.71}>
-        <cylinderGeometry args={[0.62, 0.22, beamLength, 18, 1, true]} />
-        <meshBasicMaterial
-          color={preset.theme.beaconOuter}
-          transparent
-          opacity={0.16}
-          toneMapped={false}
-          depthTest
-          depthWrite={false}
-          side={DoubleSide}
-          blending={AdditiveBlending}
-        />
-      </mesh>
-      <mesh ref={beamInnerRef} position={[0, beamCenterY, 0]} renderOrder={6.72}>
-        <cylinderGeometry args={[0.22, 0.08, beamLength, 14, 1, true]} />
-        <meshBasicMaterial
-          color={preset.theme.beaconInner}
-          transparent
-          opacity={0.28}
-          toneMapped={false}
-          depthTest
-          depthWrite={false}
-          side={DoubleSide}
-          blending={AdditiveBlending}
-        />
-      </mesh>
-      <mesh position={[0, tower.height + 0.2, 0]} renderOrder={6.73}>
-        <cylinderGeometry args={[0.56, 0.56, 0.04, 24]} />
-        <meshBasicMaterial
-          color={preset.theme.beaconOuter}
-          transparent
-          opacity={0.22}
-          toneMapped={false}
-          depthTest
-          depthWrite={false}
-          blending={AdditiveBlending}
-        />
-      </mesh>
-      <mesh ref={topHaloRef} position={[0, tower.height + 0.32, 0]} renderOrder={6.74}>
-        <cylinderGeometry args={[0.42, 0.42, 0.05, 20]} />
-        <meshBasicMaterial
-          color={preset.theme.beaconInner}
-          transparent
-          opacity={0.34}
-          toneMapped={false}
-          depthTest
-          depthWrite={false}
-          blending={AdditiveBlending}
-        />
-      </mesh>
     </group>
   );
 }
@@ -5679,274 +4736,13 @@ function TopCoinLogoDisc({
   );
 }
 
-function HoverProjectionTracker({
-  tower,
-  onHudUpdate
-}: {
-  tower: TowerDatum | null;
-  onHudUpdate?: (snapshot: HoverHudSnapshot) => void;
-}) {
-  const { camera, size } = useThree();
-  const smoothedAnchorRef = useRef<{ x: number; y: number } | null>(null);
-  const smoothedLabelRef = useRef<{ x: number; y: number } | null>(null);
-  const lastSentRef = useRef<HoverHudSnapshot>(HOVER_HUD_HIDDEN);
-
-  useEffect(() => {
-    if (!tower) {
-      smoothedAnchorRef.current = null;
-      smoothedLabelRef.current = null;
-      if (lastSentRef.current.visible) {
-        lastSentRef.current = HOVER_HUD_HIDDEN;
-        onHudUpdate?.(HOVER_HUD_HIDDEN);
-      }
-    }
-  }, [tower, onHudUpdate]);
-
-  useEffect(() => {
-    return () => {
-      onHudUpdate?.(HOVER_HUD_HIDDEN);
-    };
-  }, [onHudUpdate]);
-
-  useFrame(() => {
-    if (!tower || !onHudUpdate) return;
-
-    hoverProjectWorld.set(tower.x, tower.height + 0.4, tower.z);
-    hoverProjectNdc.copy(hoverProjectWorld).project(camera);
-    if (!Number.isFinite(hoverProjectNdc.x) || !Number.isFinite(hoverProjectNdc.y) || hoverProjectNdc.z > 1.1) {
-      if (lastSentRef.current.visible) {
-        lastSentRef.current = HOVER_HUD_HIDDEN;
-        onHudUpdate(HOVER_HUD_HIDDEN);
-      }
-      return;
-    }
-
-    const rawAnchorX = (hoverProjectNdc.x * 0.5 + 0.5) * size.width;
-    const rawAnchorY = (-hoverProjectNdc.y * 0.5 + 0.5) * size.height;
-    const anchorX = MathUtils.clamp(rawAnchorX, 0, size.width);
-    const anchorY = MathUtils.clamp(rawAnchorY, 0, size.height);
-
-    let targetLabelX = anchorX - HOVER_LABEL_WIDTH_PX * 0.5;
-    let targetLabelY = anchorY - HOVER_LABEL_HEIGHT_PX - HOVER_LABEL_OFFSET_Y_PX;
-    if (targetLabelY < HOVER_LABEL_EDGE_PAD_PX) {
-      targetLabelY = Math.min(
-        size.height - HOVER_LABEL_HEIGHT_PX - HOVER_LABEL_EDGE_PAD_PX,
-        anchorY + HOVER_LABEL_OFFSET_Y_PX * 0.65
-      );
-    }
-    targetLabelX = MathUtils.clamp(
-      targetLabelX,
-      HOVER_LABEL_EDGE_PAD_PX,
-      Math.max(HOVER_LABEL_EDGE_PAD_PX, size.width - HOVER_LABEL_WIDTH_PX - HOVER_LABEL_EDGE_PAD_PX)
-    );
-    targetLabelY = MathUtils.clamp(
-      targetLabelY,
-      HOVER_LABEL_EDGE_PAD_PX,
-      Math.max(HOVER_LABEL_EDGE_PAD_PX, size.height - HOVER_LABEL_HEIGHT_PX - HOVER_LABEL_EDGE_PAD_PX)
-    );
-
-    const sa = smoothedAnchorRef.current ?? { x: anchorX, y: anchorY };
-    const sl = smoothedLabelRef.current ?? { x: targetLabelX, y: targetLabelY };
-    sa.x = MathUtils.lerp(sa.x, anchorX, HOVER_LABEL_LERP);
-    sa.y = MathUtils.lerp(sa.y, anchorY, HOVER_LABEL_LERP);
-    sl.x = MathUtils.lerp(sl.x, targetLabelX, HOVER_LABEL_LERP);
-    sl.y = MathUtils.lerp(sl.y, targetLabelY, HOVER_LABEL_LERP);
-    smoothedAnchorRef.current = sa;
-    smoothedLabelRef.current = sl;
-
-    const next: HoverHudSnapshot = {
-      visible: true,
-      towerSequence: tower.sequence,
-      anchorX: sa.x,
-      anchorY: sa.y,
-      labelX: sl.x,
-      labelY: sl.y
-    };
-    const prev = lastSentRef.current;
-    const changed =
-      !prev.visible ||
-      prev.towerSequence !== next.towerSequence ||
-      Math.abs(prev.anchorX - next.anchorX) > 0.25 ||
-      Math.abs(prev.anchorY - next.anchorY) > 0.25 ||
-      Math.abs(prev.labelX - next.labelX) > 0.25 ||
-      Math.abs(prev.labelY - next.labelY) > 0.25;
-    if (changed) {
-      lastSentRef.current = next;
-      onHudUpdate(next);
-    }
-  });
-
-  return null;
-}
-
-function HoverHudOverlay({
-  tower,
-  preset,
-  hudStore
-}: {
-  tower: TowerDatum | null;
-  preset: CryptoCityPreset;
-  hudStore: ReturnType<typeof createFrameStore<HoverHudSnapshot>>;
-}) {
-  const hud = hudStore.getSnapshot();
-  const layout = useHoverHudLayout(hudStore, tower?.sequence ?? null, HOVER_LABEL_WIDTH_PX, HOVER_LABEL_HEIGHT_PX);
-  if (!tower) return null;
-  const isTopCoins = tower.mode === 'top200';
-  const topTicker = getTopCoinTicker(tower.symbol, tower.baseAsset);
-
-  const lineStartX = hud.labelX + HOVER_LABEL_WIDTH_PX * 0.5;
-  const labelBelowAnchor = hud.labelY > hud.anchorY;
-  const lineStartY = labelBelowAnchor ? hud.labelY : hud.labelY + HOVER_LABEL_HEIGHT_PX;
-  const dx = hud.anchorX - lineStartX;
-  const dy = hud.anchorY - lineStartY;
-  const lineLen = Math.max(6, Math.hypot(dx, dy));
-  const lineAngle = Math.atan2(dy, dx);
-
-  return (
-    <div
-      ref={layout.root}
-      style={{
-        position: 'absolute',
-        inset: 0,
-        pointerEvents: 'none',
-        zIndex: 5
-      }}
-      aria-hidden="true"
-    >
-      <div
-        ref={layout.label}
-        style={{
-          position: 'absolute',
-          left: hud.labelX,
-          top: hud.labelY,
-          width: HOVER_LABEL_WIDTH_PX,
-          height: HOVER_LABEL_HEIGHT_PX,
-          borderRadius: 12,
-          border: `1px solid ${withAlpha(preset.theme.hudAccentRgb, 0.55)}`,
-          background: 'linear-gradient(180deg, rgba(12,15,20,0.96), rgba(8,10,14,0.92))',
-          boxShadow: `0 0 0 1px ${withAlpha(preset.theme.hudAccentRgb, 0.08)} inset, 0 8px 22px rgba(0,0,0,0.35)`,
-          color: preset.theme.labelTextPrimary,
-          padding: '10px 12px',
-          backdropFilter: 'blur(2px)'
-        }}
-      >
-        <div
-          style={{
-            position: 'absolute',
-            left: 8,
-            top: 8,
-            width: 16,
-            height: 16,
-            borderLeft: `2px solid ${withAlpha(preset.theme.hudAccentRgb, 0.95)}`,
-            borderTop: `2px solid ${withAlpha(preset.theme.hudAccentRgb, 0.95)}`
-          }}
-        />
-        <div
-          style={{
-            fontSize: isTopCoins ? 20 : 22,
-            fontWeight: 700,
-            lineHeight: 1.05,
-            letterSpacing: '0.01em'
-          }}
-        >
-          {isTopCoins ? topTicker : fmtUsdCompact(tower.usdNotional)}
-        </div>
-        <div
-          style={{
-            marginTop: 8,
-            fontSize: 13,
-            fontWeight: 600,
-            color: preset.theme.labelTextSecondary,
-            letterSpacing: '0.03em'
-          }}
-        >
-          {isTopCoins
-            ? `${fmtSignedPct(tower.priceChangePercent ?? 0)} · ${fmtUsdCompact(tower.quoteVolume24h ?? 0)}`
-            : `${fmtAssetAmount(tower.btcVolume, preset.assetTicker)}`}
-        </div>
-        <div
-          style={{
-            marginTop: 4,
-            fontSize: 11,
-            fontWeight: 600,
-            color: preset.theme.labelTextMuted,
-            letterSpacing: '0.03em'
-          }}
-        >
-          {isTopCoins
-            ? `${tower.baseAsset ?? tower.symbol ?? 'N/A'} · px ${fmtFixed(tower.lastPrice ?? 0, 4)}`
-            : `logU ${fmtFixed(tower.logUsd, 2)} · S ${fmtFixed(tower.heightScore, 2)} · H ${fmtFixed(tower.height, 1)}`}
-        </div>
-        <div
-          style={{
-            marginTop: 2,
-            fontSize: 10,
-            fontWeight: 600,
-            color: withAlpha(preset.theme.hudAccentRgb, 0.68),
-            letterSpacing: '0.04em'
-          }}
-        >
-          {isTopCoins
-            ? `rank ${tower.rank ?? '-'} · base ${fmtFixed(tower.baseW, 2)}×${fmtFixed(tower.baseD, 2)}`
-            : `base ${fmtFixed(tower.baseW, 2)}×${fmtFixed(tower.baseD, 2)}`}
-        </div>
-        {ENABLE_DISTRICTS && !isTopCoins ? (
-          <div
-            style={{
-              marginTop: 4,
-              fontSize: 11,
-              fontWeight: 600,
-              color: withAlpha(preset.theme.hudAccentRgb, 0.72),
-              letterSpacing: '0.06em',
-              textTransform: 'uppercase'
-            }}
-          >
-            District {tower.districtId + 1}
-          </div>
-        ) : null}
-      </div>
-
-      <div
-        ref={layout.line}
-        style={{
-          position: 'absolute',
-          left: lineStartX,
-          top: lineStartY,
-          width: lineLen,
-          height: 2,
-          background: `linear-gradient(90deg, ${withAlpha(preset.theme.hudAccentRgb, 0.65)}, ${withAlpha(
-            preset.theme.hudAccentRgb,
-            0.9
-          )})`,
-          transformOrigin: '0 50%',
-          transform: `rotate(${lineAngle}rad)`,
-          boxShadow: `0 0 8px ${withAlpha(preset.theme.hudAccentRgb, 0.35)}`
-        }}
-      />
-      <div
-        ref={layout.anchor}
-        style={{
-          position: 'absolute',
-          left: hud.anchorX - 3,
-          top: hud.anchorY - 3,
-          width: 6,
-          height: 6,
-          borderRadius: 999,
-          background: preset.theme.primary,
-          boxShadow: `0 0 10px ${withAlpha(preset.theme.hudAccentRgb, 0.75)}`
-        }}
-      />
-    </div>
-  );
-}
-
 function AnimatedHoloTower({
   tower,
   hoveredTowerSequence,
   selectedTowerSequence,
   discFocusAnchorX,
   discFocusAnchorZ,
-  isTallest,
+  tallestRoof,
   onHoverTower,
   onSelectTower,
   preset,
@@ -5957,7 +4753,7 @@ function AnimatedHoloTower({
   selectedTowerSequence: number | null;
   discFocusAnchorX: number;
   discFocusAnchorZ: number;
-  isTallest: boolean;
+  tallestRoof: TowerRoof | null;
   onHoverTower?: (sequence: number | null) => void;
   onSelectTower?: (sequence: number) => void;
   preset: CryptoCityPreset;
@@ -5971,6 +4767,7 @@ function AnimatedHoloTower({
     transitionLoad: number;
   };
 }) {
+  const isTallest = tallestRoof !== null;
   const groupRef = useRef<Group>(null);
   useRenderBatchGroup(groupRef);
   const coreRefs = useRef<Array<Mesh | null>>([]);
@@ -5996,7 +4793,7 @@ function AnimatedHoloTower({
   const presetWarmColor = useMemo(() => new Color(preset.theme.warm), [preset.theme.warm]);
   const presetPaleColor = useMemo(() => new Color(preset.theme.pale), [preset.theme.pale]);
   const strokeColor = useMemo(() => new Color(preset.theme.warm), [preset.theme.warm]);
-  const segments = useMemo(() => buildTowerSegments(tower), [tower.archetypeId, tower.height, tower.footprintX, tower.footprintZ, tower.taper, tower.podiumRatio, tower.crownRatio]);
+  const segments = useMemo(() => buildTowerSegments(tower), [tower.sequence, tower.archetypeId, tower.height, tower.footprintX, tower.footprintZ, tower.taper, tower.podiumRatio, tower.crownRatio]);
   const outlineGeometries = useMemo(() => segments.map(() => TOWER_OUTLINE_GEOMETRY), [segments.length]);
   const outlineMaterial = useMemo(() => {
     const m = new LineBasicMaterial({
@@ -6013,11 +4810,10 @@ function AnimatedHoloTower({
     return m;
   }, [strokeColor]);
   const topSegment = segments[segments.length - 1] ?? null;
-  const bandFractions = useMemo(() => {
-    const base = [0.2, 0.42, 0.66, 0.86];
-    const wobble = ((tower.sequence % 17) - 8) * 0.0025;
-    return base.map((v, i) => MathUtils.clamp(v + wobble * (i + 1), 0.12, 0.92));
-  }, [tower.sequence]);
+  const bands = useMemo(
+    () => tower.mode === 'top200' ? [] : towerBands(segments, tower.sequence, tower.height),
+    [segments, tower.mode, tower.sequence, tower.height]
+  );
   const microPanelFractions = useMemo(() => {
     if (!ENABLE_TOWER_MICRO_BANDS) return [] as number[];
     const base = tower.height > 12 ? [0.31, 0.58] : [0.44];
@@ -6030,24 +4826,23 @@ function AnimatedHoloTower({
     ENABLE_DATA_FORM_EXTRAS && (tower.intensity > 0.82 || tower.heightScore > 0.9) ? (hash01(tower.sequence, 5423) > 0.55 ? 2 : 1) : 0;
   const antennaOffsets = useMemo(() => {
     const offsets: Array<[number, number]> = [];
-    const rx = Math.max(0.12, tower.footprintX * 0.22);
-    const rz = Math.max(0.12, tower.footprintZ * 0.22);
+    const rx = topSegment.sx * 0.26;
+    const rz = topSegment.sz * 0.26;
     for (let i = 0; i < antennaCount; i++) {
       const sx = i === 0 ? -1 : 1;
       offsets.push([sx * rx * MathUtils.lerp(0.6, 1.0, hash01(tower.sequence, i, 5431)), rz * (hash01(tower.sequence, i, 5437) - 0.5)]);
     }
     return offsets;
-  }, [antennaCount, tower.footprintX, tower.footprintZ, tower.sequence]);
+  }, [antennaCount, topSegment, tower.sequence]);
 
   useEffect(() => {
     coreRefs.current.length = segments.length;
     shellRefs.current.length = segments.length;
     edgeRefs.current.length = segments.length;
-    bandRefs.current.length = bandFractions.length;
+    bandRefs.current.length = bands.length;
     microBandRefs.current.length = microPanelFractions.length;
     antennaTipRefs.current.length = antennaCount;
-    rainRefs.current.length = 3;
-  }, [segments.length, bandFractions.length, microPanelFractions.length, antennaCount]);
+  }, [segments.length, bands.length, microPanelFractions.length, antennaCount]);
 
   useEffect(() => () => outlineMaterial.dispose(), [outlineMaterial]);
 
@@ -6081,6 +4876,11 @@ function AnimatedHoloTower({
       group.scale.y = 1;
     }
 
+    if (tallestRoof) {
+      tallestRoof.x = group.position.x + (topSegment.ox ?? 0);
+      tallestRoof.y = group.position.y + (topSegment.y + topSegment.height / 2) * group.scale.y;
+      tallestRoof.z = group.position.z + (topSegment.oz ?? 0);
+    }
     const birthGlowAlpha = settledRef.current ? 1 : glowAlphaBirth;
     const nonHoverFocusFactor = focusMode && !isHovered ? focusMixRef.current : 0;
     const focusDim = MathUtils.lerp(1, FOCUS_NON_HOVER_DIM, nonHoverFocusFactor);
@@ -6269,7 +5069,7 @@ function AnimatedHoloTower({
       if (!rain) continue;
       const phase = ((Date.now() * 0.00023 + tower.sequence * 0.13 + i * 0.37) % 1 + 1) % 1;
       const sparseWindow = phase < 0.28;
-      rain.visible = tower.mode === 'top200' && (tower.rank ?? 999) <= 20 && sparseWindow;
+      rain.visible = sparseWindow;
       const mat = rain.material as { opacity?: number; color?: Color } | undefined;
       const fallPhase = ((Date.now() * 0.00032 + tower.sequence * 0.043 + i * 0.31) % 1 + 1) % 1;
       rain.position.y = tower.height + 1.1 + fallPhase * 2.2;
@@ -6324,6 +5124,7 @@ function AnimatedHoloTower({
       {segments.map((seg, i) => (
         <group key={`${tower.sequence}-seg-${seg.id}-${i}`} position={[seg.ox ?? 0, seg.y, seg.oz ?? 0]} scale={[seg.sx, seg.height, seg.sz]}>
           <mesh
+            userData={{ facadeSeed: tower.sequence % 997 + i * 0.137, facadeHeight: seg.height }}
             castShadow={RUNTIME_QUALITY_CONFIG.shadows}
             receiveShadow={RUNTIME_QUALITY_CONFIG.shadows}
             ref={(el) => {
@@ -6395,36 +5196,28 @@ function AnimatedHoloTower({
         </group>
       ))}
 
-      {tower.mode !== 'top200'
-        ? bandFractions.map((f, i) => (
-            <mesh
-              key={`${tower.sequence}-band-${i}`}
-              ref={(el) => {
-                bandRefs.current[i] = el;
-              }}
-              position={[0, tower.height * f, 0]}
-              renderOrder={6.18}
-              visible={i < tower.bandCount}
-            >
-              <boxGeometry
-                args={[
-                  Math.max(0.18, tower.footprintX * (i % 2 === 0 ? 1.04 : 0.92)),
-                  0.05,
-                  Math.max(0.18, tower.footprintZ * (i % 2 === 0 ? 1.04 : 0.92))
-                ]}
-              />
-              <meshBasicMaterial
-                color={glowColor}
-                transparent
-                opacity={0}
-                toneMapped={false}
-                depthTest
-                depthWrite={false}
-                blending={AdditiveBlending}
-              />
-            </mesh>
-          ))
-        : null}
+      {bands.map((band, i) => (
+        <mesh
+          key={`${tower.sequence}-band-${i}`}
+          ref={(el) => {
+            bandRefs.current[i] = el;
+          }}
+          position={[band.x, band.y, band.z]}
+          renderOrder={6.18}
+          visible={i < tower.bandCount}
+        >
+          <boxGeometry args={[band.w, 0.05, band.d]} />
+          <meshBasicMaterial
+            color={glowColor}
+            transparent
+            opacity={0}
+            toneMapped={false}
+            depthTest
+            depthWrite={false}
+            blending={AdditiveBlending}
+          />
+        </mesh>
+      ))}
 
       {terraceEnabled ? (
         <>
@@ -6489,7 +5282,7 @@ function AnimatedHoloTower({
         ? antennaOffsets.map((offset, i) => {
             const antennaH = MathUtils.lerp(0.55, 1.35, hash01(tower.sequence, i, 5441)) * (tower.isHero ? 1.15 : 1);
             return (
-              <group key={`${tower.sequence}-ant-${i}`} position={[offset[0], tower.height + 0.12, offset[1]]}>
+              <group key={`${tower.sequence}-ant-${i}`} position={[(topSegment.ox ?? 0) + offset[0], tower.height + 0.12, (topSegment.oz ?? 0) + offset[1]]}>
                 <mesh renderOrder={6.205}>
                   <boxGeometry args={[0.035, antennaH, 0.035]} />
                   <meshStandardMaterial
@@ -6556,50 +5349,52 @@ function AnimatedHoloTower({
       {isTallest && tower.mode !== 'top200' ? (
         <TallestCryptoDecals tower={tower} preset={preset} focusMode={focusMode} isHovered={isHovered} />
       ) : null}
-      <mesh
-        ref={topLoserHazeRef}
-        position={[0, 0.12, 0]}
-        rotation={[Math.PI, 0, 0]}
-        renderOrder={6.11}
-        visible={tower.mode === 'top200' && Boolean(tower.isTopLoser)}
-      >
-        <coneGeometry args={[Math.max(0.35, Math.max(tower.baseW, tower.baseD) * 0.46), 1.1, 28, 1, true]} />
-        <meshBasicMaterial
-          color="#6f95c8"
-          transparent
-          opacity={0}
-          toneMapped={false}
-          depthTest
-          depthWrite={false}
-          side={DoubleSide}
-          blending={AdditiveBlending}
-        />
-      </mesh>
-      <mesh
-        ref={topVolumeBandRef}
-        position={[0, 0.16, 0]}
-        rotation={[Math.PI / 2, 0, 0]}
-        renderOrder={6.19}
-        visible={tower.mode === 'top200' && Boolean(tower.isTopVolume)}
-      >
-        <torusGeometry
-          args={[
-            Math.max(0.38, Math.max(tower.baseW, tower.baseD) * 0.58),
-            Math.max(0.03, Math.max(tower.baseW, tower.baseD) * 0.045),
-            12,
-            56
-          ]}
-        />
-        <meshBasicMaterial
-          color="#f9d39c"
-          transparent
-          opacity={0}
-          toneMapped={false}
-          depthTest
-          depthWrite={false}
-          blending={AdditiveBlending}
-        />
-      </mesh>
+      {tower.mode === 'top200' && tower.isTopLoser ? (
+        <mesh
+          ref={topLoserHazeRef}
+          position={[0, 0.12, 0]}
+          rotation={[Math.PI, 0, 0]}
+          renderOrder={6.11}
+        >
+          <coneGeometry args={[Math.max(0.35, Math.max(tower.baseW, tower.baseD) * 0.46), 1.1, 28, 1, true]} />
+          <meshBasicMaterial
+            color="#6f95c8"
+            transparent
+            opacity={0}
+            toneMapped={false}
+            depthTest
+            depthWrite={false}
+            side={DoubleSide}
+            blending={AdditiveBlending}
+          />
+        </mesh>
+      ) : null}
+      {tower.mode === 'top200' && tower.isTopVolume ? (
+        <mesh
+          ref={topVolumeBandRef}
+          position={[0, 0.16, 0]}
+          rotation={[Math.PI / 2, 0, 0]}
+          renderOrder={6.19}
+        >
+          <torusGeometry
+            args={[
+              Math.max(0.38, Math.max(tower.baseW, tower.baseD) * 0.58),
+              Math.max(0.03, Math.max(tower.baseW, tower.baseD) * 0.045),
+              12,
+              56
+            ]}
+          />
+          <meshBasicMaterial
+            color="#f9d39c"
+            transparent
+            opacity={0}
+            toneMapped={false}
+            depthTest
+            depthWrite={false}
+            blending={AdditiveBlending}
+          />
+        </mesh>
+      ) : null}
       <mesh ref={sparkleRef} position={[0, tower.height + 0.95, 0]} renderOrder={6.76}>
         <sphereGeometry args={[0.18, 10, 10]} />
         <meshBasicMaterial
@@ -6612,25 +5407,26 @@ function AnimatedHoloTower({
           blending={AdditiveBlending}
         />
       </mesh>
-      <mesh
-        ref={topGainerHaloRef}
-        position={[0, tower.height + 0.24, 0]}
-        rotation={[Math.PI / 2, 0, 0]}
-        renderOrder={6.745}
-        visible={tower.mode === 'top200' && Boolean(tower.isTopGainer)}
-      >
-        <torusGeometry args={[Math.max(0.44, Math.max(tower.baseW, tower.baseD) * 0.64), Math.max(0.026, Math.max(tower.baseW, tower.baseD) * 0.035), 12, 56]} />
-        <meshBasicMaterial
-          color="#ffd9a4"
-          transparent
-          opacity={0}
-          toneMapped={false}
-          depthTest
-          depthWrite={false}
-          blending={AdditiveBlending}
-        />
-      </mesh>
-      {[0, 1, 2].map((i) => (
+      {tower.mode === 'top200' && tower.isTopGainer ? (
+        <mesh
+          ref={topGainerHaloRef}
+          position={[0, tower.height + 0.24, 0]}
+          rotation={[Math.PI / 2, 0, 0]}
+          renderOrder={6.745}
+        >
+          <torusGeometry args={[Math.max(0.44, Math.max(tower.baseW, tower.baseD) * 0.64), Math.max(0.026, Math.max(tower.baseW, tower.baseD) * 0.035), 12, 56]} />
+          <meshBasicMaterial
+            color="#ffd9a4"
+            transparent
+            opacity={0}
+            toneMapped={false}
+            depthTest
+            depthWrite={false}
+            blending={AdditiveBlending}
+          />
+        </mesh>
+      ) : null}
+      {tower.mode === 'top200' && (tower.rank ?? 999) <= 20 && [0, 1, 2].map((i) => (
         <mesh
           key={`${tower.sequence}-rain-${i}`}
           ref={(el) => {
@@ -6653,7 +5449,7 @@ function AnimatedHoloTower({
         </mesh>
       ))}
 
-      <mesh ref={crownRef} position={[0, tower.height + 0.08, 0]} renderOrder={6.2}>
+      <mesh ref={crownRef} position={[topSegment?.ox ?? 0, tower.height + 0.08, topSegment?.oz ?? 0]} renderOrder={6.2}>
         <boxGeometry
           args={[
             Math.max(0.16, (topSegment?.sx ?? tower.footprintX) * 0.9),
@@ -7112,8 +5908,6 @@ function ParksLayer({
   focusMode?: boolean;
   showFireflies?: boolean;
 }) {
-  const patchRefs = useRef<Array<Mesh | null>>([]);
-  const pathRefs = useRef<Array<Mesh | null>>([]);
   const trunkRef = useRef<ThreeInstancedMesh>(null);
   const crownRef = useRef<ThreeInstancedMesh>(null);
   const trunkWireRef = useRef<ThreeInstancedMesh>(null);
@@ -7155,11 +5949,6 @@ function ParksLayer({
     }
     return indices;
   }, [parks]);
-
-  useEffect(() => {
-    patchRefs.current.length = parks.length;
-    pathRefs.current.length = parks.length * 2;
-  }, [parks.length]);
 
   useEffect(() => {
     const trunk = trunkRef.current;
@@ -7264,24 +6053,6 @@ function ParksLayer({
     const dimScale = MathUtils.lerp(1, FOCUS_GROUND_DIM, focusMixRef.current);
     const perfNowMs = performance.now();
     const wallNowMs = Date.now();
-    for (let i = 0; i < patchRefs.current.length; i++) {
-      const patch = patchRefs.current[i];
-      const pathA = pathRefs.current[i * 2];
-      const pathB = pathRefs.current[i * 2 + 1];
-      const patchMat = patch?.material as { opacity?: number } | undefined;
-      const pathAMat = pathA?.material as { opacity?: number } | undefined;
-      const pathBMat = pathB?.material as { opacity?: number } | undefined;
-      const park = parks[i];
-      const parkNowMs = park ? resolveClockNowForEmittedAt(park.emittedAt, perfNowMs, wallNowMs) : perfNowMs;
-      const parkElapsed = park ? parkNowMs - park.emittedAt : BIRTH_RISE_MS + BIRTH_GLOW_RAMP_MS;
-      const parkRiseT = MathUtils.clamp(parkElapsed / BIRTH_RISE_MS, 0, 1);
-      const parkGlowT = MathUtils.clamp((parkElapsed - BIRTH_GLOW_DELAY_MS) / BIRTH_GLOW_RAMP_MS, 0, 1);
-      const parkBirthAlpha = easeOutCubic(parkGlowT) * MathUtils.clamp(parkRiseT * 1.15, 0, 1);
-      if (patchMat) patchMat.opacity = MathUtils.damp(patchMat.opacity ?? 0.92, 0.92 * dimScale * parkBirthAlpha, 8.5, delta);
-      if (pathAMat) pathAMat.opacity = MathUtils.damp(pathAMat.opacity ?? 0.14, 0.14 * dimScale * parkBirthAlpha, 8.5, delta);
-      if (pathBMat) pathBMat.opacity = MathUtils.damp(pathBMat.opacity ?? 0.1, 0.1 * dimScale * parkBirthAlpha, 8.5, delta);
-    }
-
     const trunk = trunkRef.current;
     const crown = crownRef.current;
     const trunkWire = trunkWireRef.current;
@@ -7425,195 +6196,7 @@ function ParksLayer({
 
   return (
     <group>
-      {parks.map((park, parkIndex) => {
-        const lineLen = Math.min(park.w, park.d) * MathUtils.lerp(0.42, 0.78, hash01(parkIndex, park.w, park.d, 8011));
-        const footpathSeg =
-          park.linkX == null || park.linkZ == null ? null : segmentFromPoints(park.x, park.z, park.linkX, park.linkZ);
-        return (
-          <group key={park.id}>
-            <group
-              position={[park.x, PARK_PATCH_Y, park.z]}
-              rotation={[-Math.PI / 2, park.yaw, 0]}
-              renderOrder={2.55}
-            >
-              {ENABLE_PARK_PAD ? (
-                <>
-                  <mesh
-                    ref={(el) => {
-                      patchRefs.current[parkIndex] = el;
-                    }}
-                    renderOrder={2.55}
-                  >
-                    <circleGeometry args={[Math.max(0.6, park.radius), 20]} />
-                    <meshStandardMaterial
-                      color={park.patchColor}
-                      roughness={0.84}
-                      metalness={0.06}
-                      emissive="#10151b"
-                      emissiveIntensity={0.025}
-                      transparent
-                      opacity={0.16}
-                      depthTest
-                      depthWrite
-                      polygonOffset
-                      polygonOffsetFactor={-1}
-                      polygonOffsetUnits={-1}
-                    />
-                  </mesh>
-                  <mesh position={[0, 0.004, 0]} renderOrder={2.57}>
-                    <ringGeometry args={[Math.max(0.4, park.radius * 0.9), Math.max(0.45, park.radius * 1.08), 32]} />
-                    <meshBasicMaterial
-                      color={preset.theme.primary}
-                      transparent
-                      opacity={0.07}
-                      toneMapped={false}
-                      depthTest
-                      depthWrite={false}
-                      blending={AdditiveBlending}
-                      polygonOffset
-                      polygonOffsetFactor={-1}
-                      polygonOffsetUnits={-1}
-                    />
-                  </mesh>
-                </>
-              ) : null}
-
-              {ENABLE_PARK_HARDSCAPE_DETAILS ? (
-                <>
-                  <mesh position={[0, 0.003, 0]} renderOrder={2.58}>
-                    <boxGeometry args={[park.w * 0.98, 0.01, 0.04]} />
-                    <meshBasicMaterial
-                      color={park.edgeColor}
-                      transparent
-                      opacity={0.015}
-                      toneMapped={false}
-                      depthTest
-                      depthWrite={false}
-                      blending={AdditiveBlending}
-                    />
-                  </mesh>
-                  <mesh position={[0, -0.003, 0]} renderOrder={2.58}>
-                    <boxGeometry args={[park.w * 0.98, 0.01, 0.04]} />
-                    <meshBasicMaterial
-                      color={park.edgeColor}
-                      transparent
-                      opacity={0.015}
-                      toneMapped={false}
-                      depthTest
-                      depthWrite={false}
-                      blending={AdditiveBlending}
-                    />
-                  </mesh>
-                  <mesh position={[park.w * 0.5 - 0.02, 0, 0]} renderOrder={2.58}>
-                    <boxGeometry args={[0.04, 0.01, park.d * 0.98]} />
-                    <meshBasicMaterial
-                      color={park.edgeColor}
-                      transparent
-                      opacity={0.015}
-                      toneMapped={false}
-                      depthTest
-                      depthWrite={false}
-                      blending={AdditiveBlending}
-                    />
-                  </mesh>
-                  <mesh position={[-park.w * 0.5 + 0.02, 0, 0]} renderOrder={2.58}>
-                    <boxGeometry args={[0.04, 0.01, park.d * 0.98]} />
-                    <meshBasicMaterial
-                      color={park.edgeColor}
-                      transparent
-                      opacity={0.015}
-                      toneMapped={false}
-                      depthTest
-                      depthWrite={false}
-                      blending={AdditiveBlending}
-                    />
-                  </mesh>
-
-                  <mesh
-                    ref={(el) => {
-                      pathRefs.current[parkIndex * 2] = el;
-                    }}
-                    position={[0, 0.006, 0]}
-                    renderOrder={2.6}
-                  >
-                    <boxGeometry args={[Math.max(0.12, park.w * 0.12), 0.012, lineLen]} />
-                    <meshBasicMaterial
-                      color="#fff2dc"
-                      transparent
-                      opacity={0.03}
-                      toneMapped={false}
-                      depthTest
-                      depthWrite={false}
-                      polygonOffset
-                      polygonOffsetFactor={-1}
-                      polygonOffsetUnits={-2}
-                    />
-                  </mesh>
-                  <mesh
-                    ref={(el) => {
-                      pathRefs.current[parkIndex * 2 + 1] = el;
-                    }}
-                    position={[0, 0.0065, 0]}
-                    rotation={[0, 0, Math.PI / 2]}
-                    renderOrder={2.6}
-                  >
-                    <boxGeometry args={[Math.max(0.12, park.w * 0.08), 0.012, lineLen * 0.58]} />
-                    <meshBasicMaterial
-                      color={preset.theme.primary}
-                      transparent
-                      opacity={0.025}
-                      toneMapped={false}
-                      depthTest
-                      depthWrite={false}
-                      polygonOffset
-                      polygonOffsetFactor={-1}
-                      polygonOffsetUnits={-2}
-                    />
-                  </mesh>
-                </>
-              ) : null}
-            </group>
-            {ENABLE_PARKS_V2 && ENABLE_PARK_FOOTPATH_LINK && footpathSeg && footpathSeg.length > 1.6 ? (
-              <group
-                position={[footpathSeg.midX, PARK_PATCH_Y + 0.0014, footpathSeg.midZ]}
-                rotation={[0, footpathSeg.yaw, 0]}
-                renderOrder={2.66}
-              >
-                <mesh renderOrder={2.66}>
-                  <boxGeometry args={[0.028, 0.01, footpathSeg.length]} />
-                  <meshBasicMaterial
-                    color={preset.theme.groundArterySecondary}
-                    transparent
-                    opacity={0.11}
-                    toneMapped={false}
-                    depthTest
-                    depthWrite={false}
-                    polygonOffset
-                    polygonOffsetFactor={-2}
-                    polygonOffsetUnits={-3}
-                  />
-                </mesh>
-                <mesh position={[0, 0.0015, 0]} renderOrder={2.67}>
-                  <boxGeometry args={[0.012, 0.009, footpathSeg.length * 0.96]} />
-                  <meshBasicMaterial
-                    color={preset.theme.primary}
-                    transparent
-                    opacity={0.09}
-                    toneMapped={false}
-                    depthTest
-                    depthWrite={false}
-                    blending={AdditiveBlending}
-                    polygonOffset
-                    polygonOffsetFactor={-2}
-                    polygonOffsetUnits={-4}
-                  />
-                </mesh>
-              </group>
-            ) : null}
-          </group>
-        );
-      })}
-
+      <ParkWalks parks={parks} trees={trees} focusMode={focusMode} />
       <instancedMesh ref={trunkRef} args={[undefined, undefined, Math.max(1, trees.length)]} renderOrder={2.72} frustumCulled={false}>
         <cylinderGeometry args={[0.08, 0.1, 1, 6]} />
         <meshBasicMaterial
@@ -7882,321 +6465,6 @@ function TraceStrips({
   );
 }
 
-function TrafficParticles({
-  particles,
-  focusMode = false,
-  introLifeAlpha = 1,
-  clutter = 0
-}: {
-  particles: TrafficParticleDatum[];
-  focusMode?: boolean;
-  introLifeAlpha?: number;
-  clutter?: number;
-}) {
-  const { camera } = useThree();
-  const bodyRef = useRef<ThreeInstancedMesh>(null);
-  const cabinRef = useRef<ThreeInstancedMesh>(null);
-  const bodyWireRef = useRef<ThreeInstancedMesh>(null);
-  const cabinWireRef = useRef<ThreeInstancedMesh>(null);
-  const lightRef = useRef<ThreeInstancedMesh>(null);
-  const glowRef = useRef<ThreeInstancedMesh>(null);
-  const tempMatrixRef = useRef(new Matrix4());
-  const tempPosRef = useRef(new Vector3());
-  const tempPos2Ref = useRef(new Vector3());
-  const tempPos3Ref = useRef(new Vector3());
-  const tempPos4Ref = useRef(new Vector3());
-  const tempOffsetRef = useRef(new Vector3());
-  const tempScaleRef = useRef(new Vector3(1, 1, 1));
-  const identityQuatRef = useRef(new Quaternion());
-  const tempColorRef = useRef(new Color());
-  const trafficUpRef = useRef(new Vector3(0, 1, 0));
-  const trafficQuatRef = useRef(new Quaternion());
-  const focusMixRef = useRef(0);
-  useEffect(() => {
-    const body = bodyRef.current;
-    const cabin = cabinRef.current;
-    const bodyWire = bodyWireRef.current;
-    const cabinWire = cabinWireRef.current;
-    const light = lightRef.current;
-    const glow = glowRef.current;
-    if (!body || !cabin || !bodyWire || !cabinWire || !light || !glow) return;
-    const capacity = Math.max(1, body.instanceMatrix.count);
-    const count = Math.min(particles.length, capacity);
-    body.count = 0;
-    cabin.count = 0;
-    bodyWire.count = 0;
-    cabinWire.count = 0;
-    light.count = 0;
-    glow.count = 0;
-    for (let i = 0; i < count; i++) {
-      const p = particles[i];
-      if (!p) continue;
-      light.setColorAt(i, tempColorRef.current.set(DEBUG_FORCE_TRAFFIC_VIS ? '#ff3cf0' : '#ffffff'));
-      glow.setColorAt(i, tempColorRef.current.set(DEBUG_FORCE_TRAFFIC_VIS ? '#ff3cf0' : p.color));
-    }
-    body.instanceMatrix.needsUpdate = true;
-    cabin.instanceMatrix.needsUpdate = true;
-    bodyWire.instanceMatrix.needsUpdate = true;
-    cabinWire.instanceMatrix.needsUpdate = true;
-    light.instanceMatrix.needsUpdate = true;
-    glow.instanceMatrix.needsUpdate = true;
-    if (light.instanceColor) light.instanceColor.needsUpdate = true;
-    if (glow.instanceColor) glow.instanceColor.needsUpdate = true;
-  }, [particles.length]);
-
-  useFrame(({ clock }, delta) => {
-    const t = clock.getElapsedTime();
-    const visCurve = distanceVisibilityCurve(camera.position.length());
-    const introGate = MathUtils.clamp(introLifeAlpha, 0, 1) > 0.01;
-    const perfNowMs = performance.now();
-    const wallNowMs = Date.now();
-    focusMixRef.current = MathUtils.damp(focusMixRef.current, focusMode ? 1 : 0, 7.5, delta);
-    const sizeScale = MathUtils.lerp(1.15, 1.95, visCurve);
-    const body = bodyRef.current;
-    const cabin = cabinRef.current;
-    const bodyWire = bodyWireRef.current;
-    const cabinWire = cabinWireRef.current;
-    const light = lightRef.current;
-    const glow = glowRef.current;
-    if (!body || !cabin || !bodyWire || !cabinWire || !light || !glow) return;
-    const capacity = Math.max(1, body.instanceMatrix.count);
-    const srcCount = introGate ? Math.min(particles.length, capacity) : 0;
-    const matrix = tempMatrixRef.current;
-    const pos = tempPosRef.current;
-    const pos2 = tempPos2Ref.current;
-    const pos3 = tempPos3Ref.current;
-    const pos4 = tempPos4Ref.current;
-    const scl = tempScaleRef.current;
-    const quat = trafficQuatRef.current;
-    const up = trafficUpRef.current;
-    const localOffset = tempOffsetRef.current;
-    let visibleCount = 0;
-    for (let src = 0; src < srcCount; src++) {
-      const p = particles[src];
-      if (!p) continue;
-      const birthAt = p.emittedAt;
-      const particleNowMs = birthAt != null ? resolveClockNowForEmittedAt(birthAt, perfNowMs, wallNowMs) : perfNowMs;
-      const birthElapsed = birthAt != null ? particleNowMs - birthAt : TRAFFIC_BIRTH_FADE_MS;
-      if (birthElapsed <= 0) continue;
-      const birthAlpha = easeOutCubic(MathUtils.clamp(birthElapsed / TRAFFIC_BIRTH_FADE_MS, 0, 1));
-      const birthScale = MathUtils.lerp(0.56, 1, birthAlpha);
-      const i = visibleCount;
-      visibleCount += 1;
-      const dx = p.bx - p.ax;
-      const dz = p.bz - p.az;
-      const segLen = Math.hypot(dx, dz);
-      const trim = Math.min(0.015, Math.max(0, segLen * 0.01));
-      const invLen = segLen > 1e-6 ? 1 / segLen : 0;
-      const dirX = dx * invLen;
-      const dirZ = dz * invLen;
-      if (segLen > 1e-6 && Number.isFinite(p.yaw)) {
-        // Lock car heading to the same yaw convention as trace strips (rotation={[0, trace.yaw, 0]}).
-        quat.setFromAxisAngle(up, p.yaw);
-      } else {
-        quat.copy(identityQuatRef.current);
-      }
-      const ax = p.ax + dirX * trim;
-      const az = p.az + dirZ * trim;
-      const bx = p.bx - dirX * trim;
-      const bz = p.bz - dirZ * trim;
-      const u = (p.phase + t * p.speed) % 1;
-      const cx = MathUtils.lerp(ax, bx, u);
-      const cz = MathUtils.lerp(az, bz, u);
-      // Sit just above the orange trace core so cars appear attached to streets, not floating.
-      const bodyH = Math.max(0.034, p.sizeY * 1.34) * MathUtils.lerp(1, 1.07, visCurve) * birthScale;
-      const bodyLen = Math.max(0.26, p.sizeZ * 1.05) * MathUtils.lerp(1.0, 1.35, visCurve) * birthScale;
-      const bodyW = Math.max(0.060, p.sizeX * 0.44) * MathUtils.lerp(1.0, 1.05, visCurve) * birthScale;
-      const carBaseY = Math.max(TRACE_BASE_Y + 0.0118, p.y + 0.003);
-      pos.set(cx, carBaseY + bodyH * 0.5, cz);
-      // Car forward axis is +Z to match trace strips, so scale [width, height, length].
-      scl.set(bodyW, bodyH, bodyLen);
-      matrix.compose(pos, quat, scl);
-      body.setMatrixAt(i, matrix);
-
-      // Building-style warm-white wireframe shell (slight inflation) for readability / style consistency.
-      scl.set(bodyW * 1.035, bodyH * 1.05, bodyLen * 1.035);
-      matrix.compose(pos, quat, scl);
-      bodyWire.setMatrixAt(i, matrix);
-
-      // Low-poly cabin: narrower, taller, slightly rear-shifted to read as a car silhouette.
-      const cabLen = bodyLen * 0.46;
-      const cabH = bodyH * 0.78;
-      const cabW = bodyW * 0.80;
-      // Place cabin in car-local space so it stays attached/aligned to the body for every heading.
-      localOffset.set(0, bodyH * 0.5 + cabH * 0.5 - bodyH * 0.16, -bodyLen * 0.12).applyQuaternion(quat);
-      pos2.copy(pos).add(localOffset);
-      scl.set(cabW, cabH, cabLen);
-      matrix.compose(pos2, quat, scl);
-      cabin.setMatrixAt(i, matrix);
-      scl.set(cabW * 1.04, cabH * 1.05, cabLen * 1.04);
-      matrix.compose(pos2, quat, scl);
-      cabinWire.setMatrixAt(i, matrix);
-
-      // Front light bar / nose accent makes direction of travel obvious.
-      const barLen = Math.max(0.038, bodyLen * 0.18);
-      const barH = Math.max(0.011, bodyH * 0.30);
-      const barW = bodyW * 0.96;
-      const frontOffset = bodyLen * 0.5 - barLen * 0.5 - 0.002;
-      localOffset.set(0, -bodyH * 0.08, frontOffset).applyQuaternion(quat);
-      pos3.copy(pos).add(localOffset);
-      scl.set(barW, barH, barLen);
-      matrix.compose(pos3, quat, scl);
-      light.setMatrixAt(i, matrix);
-      if (DEBUG_FORCE_TRAFFIC_VIS) {
-        light.setColorAt(i, tempColorRef.current.set('#ff3cf0'));
-      } else {
-        light.setColorAt(i, tempColorRef.current.set('#fffdf0').multiplyScalar(MathUtils.lerp(0.28, 1, birthAlpha)));
-      }
-
-      // Soft glow shell around the body for visibility (like the old bright cards), but subtle.
-      pos4.copy(pos);
-      const glowH = bodyH * MathUtils.lerp(2.1, 3.0, visCurve);
-      const glowW = bodyW * MathUtils.lerp(2.2, 3.2, visCurve);
-      const glowLen = bodyLen * MathUtils.lerp(2.0, 3.0, visCurve);
-      scl.set(glowW, glowH, glowLen);
-      matrix.compose(pos4, quat, scl);
-      glow.setMatrixAt(i, matrix);
-      if (DEBUG_FORCE_TRAFFIC_VIS) {
-        glow.setColorAt(i, tempColorRef.current.set('#ff3cf0'));
-      } else {
-        glow.setColorAt(i, tempColorRef.current.set('#fff2cf').multiplyScalar(MathUtils.lerp(0.24, 1, birthAlpha)));
-      }
-    }
-    body.count = visibleCount;
-    cabin.count = visibleCount;
-    bodyWire.count = visibleCount;
-    cabinWire.count = visibleCount;
-    light.count = visibleCount;
-    glow.count = visibleCount;
-    body.instanceMatrix.needsUpdate = true;
-    cabin.instanceMatrix.needsUpdate = true;
-    bodyWire.instanceMatrix.needsUpdate = true;
-    cabinWire.instanceMatrix.needsUpdate = true;
-    light.instanceMatrix.needsUpdate = true;
-    glow.instanceMatrix.needsUpdate = true;
-    if (light.instanceColor) light.instanceColor.needsUpdate = true;
-    if (glow.instanceColor) glow.instanceColor.needsUpdate = true;
-
-    // Keep traffic readable at wide zoom: stronger glow shell + lights; bodies stay bright (meshBasic).
-    const dimScale = MathUtils.lerp(1, FOCUS_TRAFFIC_DIM, focusMixRef.current);
-    const introAlpha = MathUtils.clamp(introLifeAlpha, 0, 1);
-    const clutterFade = MathUtils.lerp(1, 0.88, MathUtils.clamp(clutter, 0, 1));
-    const bodyMat = body.material as { color?: Color } | undefined;
-    if (bodyMat?.color && !DEBUG_FORCE_TRAFFIC_VIS) {
-      bodyMat.color.copy(tempColorA.set('#f4fbff').lerp(tempColorB.set('#43505c'), focusMixRef.current));
-    }
-    const cabinMat = cabin.material as { color?: Color } | undefined;
-    if (cabinMat?.color && !DEBUG_FORCE_TRAFFIC_VIS) {
-      cabinMat.color.copy(tempColorA.set('#ffffff').lerp(tempColorB.set('#48525e'), focusMixRef.current * 0.95));
-    }
-    const bodyWireMat = bodyWire.material as { opacity?: number } | undefined;
-    if (bodyWireMat) bodyWireMat.opacity = DEBUG_FORCE_TRAFFIC_VIS ? 0.98 : 0.98 * dimScale * introAlpha * clutterFade;
-    const cabinWireMat = cabinWire.material as { opacity?: number } | undefined;
-    if (cabinWireMat) cabinWireMat.opacity = DEBUG_FORCE_TRAFFIC_VIS ? 0.96 : 0.96 * dimScale * introAlpha * clutterFade;
-    const glowMat = glow.material as { opacity?: number } | undefined;
-    if (glowMat) glowMat.opacity = DEBUG_FORCE_TRAFFIC_VIS ? 1 : MathUtils.lerp(0.92, 1.0, visCurve) * dimScale * introAlpha * clutterFade;
-    const lightMat = light.material as { opacity?: number } | undefined;
-    if (lightMat) {
-      lightMat.opacity = DEBUG_FORCE_TRAFFIC_VIS
-        ? 1
-        : MathUtils.lerp(0.95, 1, visCurve) * Math.max(0.35, dimScale) * introAlpha * clutterFade;
-    }
-  });
-
-  return (
-    <group>
-      {/* Render band 5: traffic cues, still depth-tested so they do not draw through towers */}
-      <instancedMesh ref={glowRef} args={[undefined, undefined, MAX_TRAFFIC_INSTANCES]} renderOrder={5.15} frustumCulled={false}>
-        <boxGeometry args={[1, 1, 1]} />
-        <meshBasicMaterial
-          vertexColors
-          transparent
-          opacity={0.95}
-          toneMapped={false}
-          depthWrite={false}
-          depthTest
-          polygonOffset
-          polygonOffsetFactor={-2}
-          polygonOffsetUnits={-4}
-          blending={AdditiveBlending}
-        />
-      </instancedMesh>
-      <instancedMesh ref={bodyRef} args={[undefined, undefined, MAX_TRAFFIC_INSTANCES]} renderOrder={5.2} frustumCulled={false}>
-        <boxGeometry args={[1, 1, 1]} />
-        <meshBasicMaterial
-          color={DEBUG_FORCE_TRAFFIC_VIS ? '#ff3cf0' : '#f4fbff'}
-          transparent={false}
-          opacity={1}
-          toneMapped={false}
-          depthWrite
-          depthTest
-          polygonOffset
-          polygonOffsetFactor={-2}
-          polygonOffsetUnits={-2}
-        />
-      </instancedMesh>
-      <instancedMesh ref={bodyWireRef} args={[undefined, undefined, MAX_TRAFFIC_INSTANCES]} renderOrder={5.23} frustumCulled={false}>
-        <boxGeometry args={[1, 1, 1]} />
-        <meshBasicMaterial
-          color={DEBUG_FORCE_TRAFFIC_VIS ? '#ffd9f5' : '#fff7e3'}
-          wireframe
-          transparent
-          opacity={0.98}
-          toneMapped={false}
-          depthWrite={false}
-          depthTest
-          polygonOffset
-          polygonOffsetFactor={-3}
-          polygonOffsetUnits={-3}
-        />
-      </instancedMesh>
-      <instancedMesh ref={cabinRef} args={[undefined, undefined, MAX_TRAFFIC_INSTANCES]} renderOrder={5.25} frustumCulled={false}>
-        <boxGeometry args={[1, 1, 1]} />
-        <meshBasicMaterial
-          color={DEBUG_FORCE_TRAFFIC_VIS ? '#ffd9f5' : '#ffffff'}
-          transparent={false}
-          toneMapped={false}
-          depthWrite
-          depthTest
-          polygonOffset
-          polygonOffsetFactor={-2}
-          polygonOffsetUnits={-2}
-        />
-      </instancedMesh>
-      <instancedMesh ref={cabinWireRef} args={[undefined, undefined, MAX_TRAFFIC_INSTANCES]} renderOrder={5.27} frustumCulled={false}>
-        <boxGeometry args={[1, 1, 1]} />
-        <meshBasicMaterial
-          color={DEBUG_FORCE_TRAFFIC_VIS ? '#ffd9f5' : '#fff7e3'}
-          wireframe
-          transparent
-          opacity={0.96}
-          toneMapped={false}
-          depthWrite={false}
-          depthTest
-          polygonOffset
-          polygonOffsetFactor={-3}
-          polygonOffsetUnits={-3}
-        />
-      </instancedMesh>
-      <instancedMesh ref={lightRef} args={[undefined, undefined, MAX_TRAFFIC_INSTANCES]} renderOrder={5.3} frustumCulled={false}>
-        <boxGeometry args={[1, 1, 1]} />
-        <meshBasicMaterial
-          vertexColors
-          transparent
-          opacity={1}
-          toneMapped={false}
-          depthWrite={false}
-          depthTest
-          polygonOffset
-          polygonOffsetFactor={-2}
-          polygonOffsetUnits={-3}
-          blending={AdditiveBlending}
-        />
-      </instancedMesh>
-    </group>
-  );
-}
-
 function DistrictBoundaryLoop({
   district,
   focusMode = false
@@ -8333,714 +6601,6 @@ function ShockwaveLayer({
   );
 }
 
-function RecordCeremonyLayer({
-  ceremonies,
-  focusMode = false,
-  sceneMaxY
-}: {
-  ceremonies: RecordCeremonyDatum[];
-  focusMode?: boolean;
-  sceneMaxY: number;
-}) {
-  const groupRefs = useRef<Array<Group | null>>([]);
-  const baseRingRefs = useRef<Array<Mesh | null>>([]);
-  const flareRefs = useRef<Array<Mesh | null>>([]);
-  const beamRefs = useRef<Array<Mesh | null>>([]);
-  const focusMixRef = useRef(0);
-
-  useEffect(() => {
-    groupRefs.current.length = ceremonies.length;
-    baseRingRefs.current.length = ceremonies.length;
-    flareRefs.current.length = ceremonies.length;
-    beamRefs.current.length = ceremonies.length;
-  }, [ceremonies.length]);
-
-  useFrame((_, delta) => {
-    focusMixRef.current = MathUtils.damp(focusMixRef.current, focusMode ? 1 : 0, 7.5, delta);
-    const dimScale = MathUtils.lerp(1, FOCUS_NON_HOVER_DIM, focusMixRef.current * 0.35);
-    const now = performance.now();
-    for (let i = 0; i < ceremonies.length; i++) {
-      const event = ceremonies[i];
-      const g = groupRefs.current[i];
-      const ring = baseRingRefs.current[i];
-      const flare = flareRefs.current[i];
-      const beam = beamRefs.current[i];
-      if (!g || !event?.active) {
-        if (g) g.visible = false;
-        continue;
-      }
-      const age = now - event.startTimeMs;
-      const t = event.durationMs > 0 ? MathUtils.clamp(age / event.durationMs, 0, 1) : 1;
-      if (t >= 1) {
-        g.visible = false;
-        event.active = false;
-        continue;
-      }
-      g.visible = true;
-      const inT = smoothstep01(Math.min(1, t * 2.2));
-      const outT = smoothstep01(Math.max(0, (t - 0.15) / 0.85));
-      const fade = 1 - outT;
-      if (ring) {
-        ring.position.set(event.x, CEREMONY_RING_Y, event.z);
-        const s = MathUtils.lerp(1, RUNTIME_QUALITY_CONFIG.reducedMotion ? 3.4 : 4.4, easeOutCubic(t));
-        ring.scale.set(s, 1, s);
-        const m = ring.material as { opacity?: number } | undefined;
-        if (m) m.opacity = MathUtils.clamp(0.18 * fade * dimScale, 0, 0.18);
-      }
-      if (flare) {
-        flare.position.set(event.x, event.towerHeight + 0.18, event.z);
-        const s = MathUtils.lerp(0.9, 1.42, inT) * MathUtils.lerp(1, 0.92, outT);
-        flare.scale.set(s, 1, s);
-        const m = flare.material as { opacity?: number } | undefined;
-        if (m) m.opacity = MathUtils.clamp(0.34 * fade * dimScale, 0, 0.34);
-      }
-      if (beam) {
-        const beamLen = Math.min(18, Math.max(7, sceneMaxY * 0.2));
-        beam.position.set(event.x, event.towerHeight + 0.55 + beamLen * 0.5, event.z);
-        beam.scale.set(1, MathUtils.lerp(0.2, 1, inT), 1);
-        const m = beam.material as { opacity?: number } | undefined;
-        if (m) m.opacity = MathUtils.clamp(0.2 * fade * dimScale, 0, 0.2);
-      }
-    }
-  });
-
-  if (!ENABLE_RECORD_CEREMONY || ceremonies.length === 0) return null;
-  return (
-    <group renderOrder={6.82}>
-      {ceremonies.map((event, i) => (
-        <group
-          key={`record-ceremony-${i}`}
-          ref={(el) => {
-            groupRefs.current[i] = el;
-          }}
-          visible={false}
-        >
-          <mesh
-            ref={(el) => {
-              baseRingRefs.current[i] = el;
-            }}
-            position={[event.x, CEREMONY_RING_Y, event.z]}
-            rotation={[Math.PI / 2, 0, 0]}
-            renderOrder={3.52}
-          >
-            <torusGeometry args={[0.85, 0.04, 8, 40]} />
-            <meshBasicMaterial
-              color="#f6b15a"
-              transparent
-              opacity={0}
-              toneMapped={false}
-              depthTest
-              depthWrite={false}
-              blending={AdditiveBlending}
-              polygonOffset
-              polygonOffsetFactor={-2}
-              polygonOffsetUnits={-3}
-            />
-          </mesh>
-          <mesh
-            ref={(el) => {
-              flareRefs.current[i] = el;
-            }}
-            position={[event.x, event.towerHeight + 0.18, event.z]}
-            renderOrder={6.84}
-          >
-            <boxGeometry args={[0.62, 0.08, 0.62]} />
-            <meshBasicMaterial
-              color="#ffe9c4"
-              transparent
-              opacity={0}
-              toneMapped={false}
-              depthTest
-              depthWrite={false}
-              blending={AdditiveBlending}
-              polygonOffset
-              polygonOffsetFactor={-2}
-              polygonOffsetUnits={-3}
-            />
-          </mesh>
-          <mesh
-            ref={(el) => {
-              beamRefs.current[i] = el;
-            }}
-            position={[event.x, event.towerHeight + 3, event.z]}
-            renderOrder={6.83}
-          >
-            <cylinderGeometry args={[0.08, 0.16, Math.min(18, Math.max(7, sceneMaxY * 0.2)), 12, 1, true]} />
-            <meshBasicMaterial
-              color="#f5cc95"
-              transparent
-              opacity={0}
-              toneMapped={false}
-              depthTest
-              depthWrite={false}
-              side={DoubleSide}
-              blending={AdditiveBlending}
-            />
-          </mesh>
-        </group>
-      ))}
-    </group>
-  );
-}
-
-type MountainUnit = {
-  angle: number;
-  radialJitter: number;
-  yawJitter: number;
-  hT: number;
-  wT: number;
-  dT: number;
-  shoulderDirT: number;
-  shoulderScaleT: number;
-  shoulderSpreadT: number;
-};
-
-function buildMountainUnits(seedOffset: number, count: number) {
-  const units: MountainUnit[] = [];
-  for (let i = 0; i < count; i++) {
-    units.push({
-      angle: ((i + 0.5) / count) * Math.PI * 2 + MathUtils.lerp(-0.11, 0.11, hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 11)),
-      radialJitter: MathUtils.lerp(-0.09, 0.09, hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 17)),
-      yawJitter: MathUtils.lerp(-0.3, 0.3, hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 19)),
-      hT: hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 23),
-      wT: hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 29),
-      dT: hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 31),
-      shoulderDirT: hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 37),
-      shoulderScaleT: hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 41),
-      shoulderSpreadT: hash01(BTC_MOUNTAIN_SEED, seedOffset, i, 43)
-    });
-  }
-  return units;
-}
-
-function buildFacetMountainGeometry(kind: 'core' | 'shoulder') {
-  const xCount = kind === 'core' ? 10 : 8;
-  const zCount = kind === 'core' ? 6 : 5;
-  const xSpan = kind === 'core' ? 2.75 : 3.15;
-  const zSpan = kind === 'core' ? 1.75 : 1.95;
-  const heightGain = kind === 'core' ? 1 : 0.62;
-  const footprintGrow = kind === 'core' ? 1.2 : 1.28;
-  const topVerts: Array<[number, number, number]> = [];
-  const positions: number[] = [];
-
-  const vertexAt = (xi: number, zi: number) => topVerts[zi * xCount + xi];
-  const pushTri = (a: [number, number, number], b: [number, number, number], c: [number, number, number]) => {
-    positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
-  };
-
-  for (let zi = 0; zi < zCount; zi++) {
-    const zn = zCount <= 1 ? 0 : zi / (zCount - 1);
-    const z = MathUtils.lerp(-zSpan, zSpan, zn);
-    for (let xi = 0; xi < xCount; xi++) {
-      const xn = xCount <= 1 ? 0 : xi / (xCount - 1);
-      const x = MathUtils.lerp(-xSpan, xSpan, xn);
-      const edgeFadeX = Math.pow(Math.sin(xn * Math.PI), 0.64);
-      const edgeFadeZ = Math.pow(Math.sin(zn * Math.PI), 0.82);
-      const peakLeft = 1.2 * Math.exp(-((x + xSpan * 0.58) ** 2) / 1.4 - ((z + 0.24) ** 2) / 2.2);
-      const peakMid = 1.82 * Math.exp(-((x - 0.18) ** 2) / 0.92 - ((z - 0.08) ** 2) / 1.16);
-      const peakRight = 1.34 * Math.exp(-((x - xSpan * 0.54) ** 2) / 1.18 - ((z + 0.28) ** 2) / 1.86);
-      const spine = 0.46 * Math.exp(-(z * z) / 3.4) * (0.84 + 0.16 * Math.cos((x + 0.45) * 1.5));
-      const shoulderLeft = 0.42 * Math.exp(-((x + xSpan * 0.92) ** 2) / 2.8 - ((z - 0.34) ** 2) / 4.8);
-      const shoulderRight = 0.38 * Math.exp(-((x - xSpan * 0.94) ** 2) / 2.4 - ((z + 0.18) ** 2) / 4.1);
-      const saddleCut = 0.24 * Math.exp(-((x + 0.82) ** 2) / 0.52 - ((z + 0.02) ** 2) / 0.78);
-      const frontBreak = 0.15 * Math.exp(-((x - 0.92) ** 2) / 0.44 - ((z - 0.72) ** 2) / 0.36);
-      const terrace = Math.sin((x * 1.12 - z * 0.72) * Math.PI) * 0.06 * (0.35 + edgeFadeZ * 0.65);
-      const warpX = x + Math.sin(z * 1.45) * 0.12 + Math.sin(x * 0.8 + z * 0.55) * 0.06;
-      const warpZ = z + Math.sin(x * 0.72) * 0.14 - Math.cos(z * 1.22) * 0.05;
-      const h = Math.max(
-        0,
-        (peakLeft + peakMid + peakRight + spine + shoulderLeft + shoulderRight - saddleCut - frontBreak + terrace) *
-          heightGain *
-          (0.58 + edgeFadeX * 0.42) *
-          (0.62 + edgeFadeZ * 0.38)
-      );
-      topVerts.push([warpX, h, warpZ]);
-    }
-  }
-
-  for (let zi = 0; zi < zCount - 1; zi++) {
-    for (let xi = 0; xi < xCount - 1; xi++) {
-      const a = vertexAt(xi, zi);
-      const b = vertexAt(xi + 1, zi);
-      const c = vertexAt(xi + 1, zi + 1);
-      const d = vertexAt(xi, zi + 1);
-      pushTri(a, b, c);
-      pushTri(a, c, d);
-    }
-  }
-
-  const perimeter: Array<[number, number]> = [];
-  for (let xi = 0; xi < xCount; xi++) perimeter.push([xi, 0]);
-  for (let zi = 1; zi < zCount; zi++) perimeter.push([xCount - 1, zi]);
-  for (let xi = xCount - 2; xi >= 0; xi--) perimeter.push([xi, zCount - 1]);
-  for (let zi = zCount - 2; zi > 0; zi--) perimeter.push([0, zi]);
-
-  const skirtVerts = perimeter.map(([xi, zi]) => {
-    const top = vertexAt(xi, zi);
-    const outwardX = top[0] * footprintGrow;
-    const outwardZ = top[2] * footprintGrow;
-    return [outwardX, 0, outwardZ] as [number, number, number];
-  });
-  const bottomCenter: [number, number, number] = [0, 0, 0];
-
-  for (let i = 0; i < perimeter.length; i++) {
-    const j = (i + 1) % perimeter.length;
-    const topA = vertexAt(perimeter[i][0], perimeter[i][1]);
-    const topB = vertexAt(perimeter[j][0], perimeter[j][1]);
-    const skirtA = skirtVerts[i];
-    const skirtB = skirtVerts[j];
-    pushTri(topA, topB, skirtB);
-    pushTri(topA, skirtB, skirtA);
-    pushTri(skirtA, skirtB, bottomCenter);
-  }
-
-  const geometry = new BufferGeometry();
-  geometry.setAttribute('position', new Float32BufferAttribute(positions, 3));
-  geometry.computeVertexNormals();
-  geometry.computeBoundingBox();
-  const bb = geometry.boundingBox;
-  if (bb) geometry.translate(0, -bb.min.y, 0);
-  return geometry;
-}
-
-function MountainsBackdrop({
-  cityRadius,
-  cityScaleMetric,
-  preset,
-  introBootAlpha
-}: {
-  cityRadius: number;
-  cityScaleMetric: number;
-  preset: CryptoCityPreset;
-  introBootAlpha: number;
-}) {
-  const farCoreRef = useRef<ThreeInstancedMesh>(null);
-  const farShoulderRef = useRef<ThreeInstancedMesh>(null);
-  const farFoothillRef = useRef<ThreeInstancedMesh>(null);
-  const midCoreRef = useRef<ThreeInstancedMesh>(null);
-  const midShoulderRef = useRef<ThreeInstancedMesh>(null);
-  const midFoothillRef = useRef<ThreeInstancedMesh>(null);
-  const peakCoreRef = useRef<ThreeInstancedMesh>(null);
-  const peakShoulderRef = useRef<ThreeInstancedMesh>(null);
-  const peakFoothillRef = useRef<ThreeInstancedMesh>(null);
-  const farGroupRef = useRef<Group>(null);
-  const midGroupRef = useRef<Group>(null);
-  const peakGroupRef = useRef<Group>(null);
-  const cityRadiusRef = useRef(cityRadius);
-  const cityScaleMetricRef = useRef(cityScaleMetric);
-  const introBootAlphaRef = useRef(introBootAlpha);
-  const targetRingRef = useRef(
-    MathUtils.clamp(
-      Math.max(cityRadius * BTC_MOUNTAIN_RING_MULT, BTC_MOUNTAIN_RING_MIN),
-      BTC_MOUNTAIN_RING_MIN,
-      BTC_MOUNTAIN_RING_MAX
-    )
-  );
-  const targetScaleRef = useRef(MathUtils.clamp(cityScaleMetric * 1.1 + cityRadius * 0.11, 46, 86));
-  const smoothRingRef = useRef(targetRingRef.current);
-  const smoothScaleRef = useRef(targetScaleRef.current);
-  const revealTimeRef = useRef(0);
-  const revealMixRef = useRef(0);
-  const mountElapsedRef = useRef(0);
-  const appliedShapeRef = useRef({ ring: NaN, scale: NaN });
-  const matrixRef = useRef(new Matrix4());
-  const quatRef = useRef(new Quaternion());
-  const posRef = useRef(new Vector3());
-  const scaleRef = useRef(new Vector3());
-  const upRef = useRef(new Vector3(0, 1, 0));
-
-  const coreGeometry = useMemo(() => buildFacetMountainGeometry('core'), []);
-  const shoulderGeometry = useMemo(() => buildFacetMountainGeometry('shoulder'), []);
-  useEffect(
-    () => () => {
-      coreGeometry.dispose();
-      shoulderGeometry.dispose();
-    },
-    [coreGeometry, shoulderGeometry]
-  );
-
-  const farUnits = useMemo(() => buildMountainUnits(101, BTC_MOUNTAIN_LAYER_FAR_COUNT), []);
-  const midUnits = useMemo(() => buildMountainUnits(211, BTC_MOUNTAIN_LAYER_MID_COUNT), []);
-  const peakUnits = useMemo(() => buildMountainUnits(307, BTC_MOUNTAIN_LAYER_PEAK_COUNT), []);
-
-  useEffect(() => {
-    cityRadiusRef.current = cityRadius;
-    cityScaleMetricRef.current = cityScaleMetric;
-  }, [cityRadius, cityScaleMetric]);
-
-  useEffect(() => {
-    introBootAlphaRef.current = introBootAlpha;
-  }, [introBootAlpha]);
-
-  useEffect(() => {
-    const updateTargets = () => {
-      const nextRing = MathUtils.clamp(
-        Math.max(cityRadiusRef.current * BTC_MOUNTAIN_RING_MULT, BTC_MOUNTAIN_RING_MIN),
-        BTC_MOUNTAIN_RING_MIN,
-        BTC_MOUNTAIN_RING_MAX
-      );
-      const scaleFromRadius = cityRadiusRef.current * 0.16;
-      const scaleFromHeights = cityScaleMetricRef.current * 1.1;
-      targetRingRef.current = nextRing;
-      targetScaleRef.current = MathUtils.clamp(scaleFromRadius + scaleFromHeights, 46, 86);
-    };
-    updateTargets();
-    const timer = window.setInterval(updateTargets, BTC_MOUNTAIN_METRIC_UPDATE_MS);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  const applyCoreLayer = (
-    mesh: ThreeInstancedMesh | null,
-    units: MountainUnit[],
-    ring: number,
-    layerScale: number,
-    yBase: number,
-    sxMult: number,
-    szMult: number
-  ) => {
-    if (!mesh) return;
-    const matrix = matrixRef.current;
-    const quat = quatRef.current;
-    const pos = posRef.current;
-    const scale = scaleRef.current;
-    const up = upRef.current;
-    const count = Math.min(units.length, mesh.instanceMatrix.count);
-    for (let i = 0; i < count; i++) {
-      const unit = units[i];
-      const radial = ring * (1 + unit.radialJitter);
-      const x = Math.sin(unit.angle) * radial;
-      const z = Math.cos(unit.angle) * radial;
-      const yaw = unit.angle + Math.PI + unit.yawJitter;
-      const h = layerScale * MathUtils.lerp(0.56, 1.12, unit.hT);
-      const sx = h * MathUtils.lerp(0.82, 1.62, unit.wT) * sxMult;
-      const sz = h * MathUtils.lerp(0.8, 1.58, unit.dT) * szMult;
-      quat.setFromAxisAngle(up, yaw);
-      pos.set(x, yBase, z);
-      scale.set(sx, h, sz);
-      matrix.compose(pos, quat, scale);
-      mesh.setMatrixAt(i, matrix);
-    }
-    mesh.count = count;
-    mesh.instanceMatrix.needsUpdate = true;
-  };
-
-  const applyShoulderLayer = (
-    mesh: ThreeInstancedMesh | null,
-    units: MountainUnit[],
-    ring: number,
-    layerScale: number,
-    yBase: number
-  ) => {
-    if (!mesh) return;
-    const matrix = matrixRef.current;
-    const quat = quatRef.current;
-    const pos = posRef.current;
-    const scale = scaleRef.current;
-    const up = upRef.current;
-    const count = Math.min(units.length, mesh.instanceMatrix.count);
-    for (let i = 0; i < count; i++) {
-      const unit = units[i];
-      const radial = ring * (1 + unit.radialJitter * 0.86);
-      const x = Math.sin(unit.angle) * radial;
-      const z = Math.cos(unit.angle) * radial;
-      const coreYaw = unit.angle + Math.PI + unit.yawJitter;
-      const sideYaw = coreYaw + MathUtils.lerp(-1.05, 1.05, unit.shoulderDirT);
-      const hBase = layerScale * MathUtils.lerp(0.44, 0.9, unit.hT);
-      const h = hBase * MathUtils.lerp(0.24, 0.42, unit.shoulderScaleT);
-      const offset = hBase * MathUtils.lerp(0.52, 1.04, unit.shoulderSpreadT);
-      const sx = hBase * MathUtils.lerp(1.72, 3.8, unit.wT) * MathUtils.lerp(1.0, 1.18, unit.shoulderScaleT);
-      const sz = hBase * MathUtils.lerp(1.68, 3.6, unit.dT) * MathUtils.lerp(1.0, 1.16, 1 - unit.shoulderScaleT);
-      quat.setFromAxisAngle(up, sideYaw);
-      pos.set(
-        x + Math.sin(sideYaw + Math.PI * 0.5) * offset,
-        yBase - hBase * MathUtils.lerp(0.18, 0.32, unit.shoulderScaleT) - h * MathUtils.lerp(0.06, 0.14, unit.shoulderScaleT),
-        z + Math.cos(sideYaw + Math.PI * 0.5) * offset
-      );
-      scale.set(sx, h, sz);
-      matrix.compose(pos, quat, scale);
-      mesh.setMatrixAt(i, matrix);
-    }
-    mesh.count = count;
-    mesh.instanceMatrix.needsUpdate = true;
-  };
-
-  const applyFoothillLayer = (
-    mesh: ThreeInstancedMesh | null,
-    units: MountainUnit[],
-    ring: number,
-    layerScale: number,
-    yBase: number
-  ) => {
-    if (!mesh) return;
-    const matrix = matrixRef.current;
-    const quat = quatRef.current;
-    const pos = posRef.current;
-    const scale = scaleRef.current;
-    const up = upRef.current;
-    const count = Math.min(units.length, mesh.instanceMatrix.count);
-    for (let i = 0; i < count; i++) {
-      const unit = units[i];
-      const radial = ring * (1 + unit.radialJitter * 0.96);
-      const x = Math.sin(unit.angle) * radial;
-      const z = Math.cos(unit.angle) * radial;
-      const yaw = unit.angle + Math.PI + unit.yawJitter * 0.42;
-      const hBase = layerScale * MathUtils.lerp(0.3, 0.58, unit.hT);
-      const h = hBase * MathUtils.lerp(0.2, 0.36, unit.shoulderScaleT);
-      const spread = hBase * MathUtils.lerp(0.7, 1.3, unit.shoulderSpreadT);
-      const sx = hBase * MathUtils.lerp(2.6, 5.8, unit.wT);
-      const sz = hBase * MathUtils.lerp(2.5, 5.6, unit.dT);
-      quat.setFromAxisAngle(up, yaw);
-      pos.set(
-        x + Math.sin(yaw + Math.PI * 0.5) * spread * 0.32,
-        yBase - hBase * MathUtils.lerp(0.42, 0.72, unit.shoulderScaleT),
-        z + Math.cos(yaw + Math.PI * 0.5) * spread * 0.32
-      );
-      scale.set(sx, h, sz);
-      matrix.compose(pos, quat, scale);
-      mesh.setMatrixAt(i, matrix);
-    }
-    mesh.count = count;
-    mesh.instanceMatrix.needsUpdate = true;
-  };
-
-  const applyRevealToGroup = (group: Group | null, reveal: number, drop: number, swell = 1.04) => {
-    if (!group) return;
-    const eased = easeOutCubic(reveal);
-    group.visible = reveal > 0.001;
-    group.position.y = -drop * (1 - eased);
-    const sxz = MathUtils.lerp(swell, 1, eased);
-    const sy = MathUtils.lerp(0.72, 1, eased);
-    group.scale.set(sxz, sy, sxz);
-  };
-
-  useFrame((_, delta) => {
-    mountElapsedRef.current += delta;
-    smoothRingRef.current = MathUtils.damp(smoothRingRef.current, targetRingRef.current, 0.92, delta);
-    smoothScaleRef.current = MathUtils.damp(smoothScaleRef.current, targetScaleRef.current, 0.95, delta);
-
-    const introGate = smoothstep01(remapClamped(introBootAlphaRef.current, 0.82, 0.995));
-    if (introGate > 0.001) {
-      revealTimeRef.current += delta * MathUtils.lerp(0.45, 1, introGate);
-    } else {
-      revealTimeRef.current = 0;
-    }
-
-    const revealDur = RUNTIME_QUALITY_CONFIG.reducedMotion ? BTC_MOUNTAIN_REVEAL_FALLBACK_S * 0.7 : BTC_MOUNTAIN_REVEAL_LAYER_DUR_S;
-    const farReveal = smoothstep01(remapClamped(revealTimeRef.current, 0, revealDur));
-    const midReveal = smoothstep01(
-      remapClamped(revealTimeRef.current, BTC_MOUNTAIN_REVEAL_MID_DELAY_S, BTC_MOUNTAIN_REVEAL_MID_DELAY_S + revealDur)
-    );
-    const peakReveal = smoothstep01(
-      remapClamped(revealTimeRef.current, BTC_MOUNTAIN_REVEAL_PEAK_DELAY_S, BTC_MOUNTAIN_REVEAL_PEAK_DELAY_S + revealDur)
-    );
-
-    farGroupRef.current?.rotateY(delta * 0.00018);
-    midGroupRef.current?.rotateY(-delta * 0.00013);
-    peakGroupRef.current?.rotateY(delta * 0.00009);
-
-    const ring = smoothRingRef.current;
-    const scale = smoothScaleRef.current;
-    applyRevealToGroup(farGroupRef.current, farReveal, scale * 0.24, 1.035);
-    applyRevealToGroup(midGroupRef.current, midReveal, scale * 0.3, 1.05);
-    applyRevealToGroup(peakGroupRef.current, peakReveal, scale * 0.36, 1.06);
-    if (ring === appliedShapeRef.current.ring && scale === appliedShapeRef.current.scale) return;
-    appliedShapeRef.current = { ring, scale };
-    const farY = GROUND_DECK_Y - scale * 0.56;
-    const midY = GROUND_DECK_Y - scale * 0.6;
-    const peakY = GROUND_DECK_Y - scale * 0.62;
-    applyCoreLayer(farCoreRef.current, farUnits, ring * 1.01, scale * 0.72, farY, 1.3, 1.08);
-    applyShoulderLayer(
-      farShoulderRef.current,
-      farUnits,
-      ring * 1.01,
-      scale * 0.54,
-      farY
-    );
-    applyFoothillLayer(farFoothillRef.current, farUnits, ring * 1.01, scale * 0.44, farY);
-    applyCoreLayer(midCoreRef.current, midUnits, ring * 0.9, scale * 0.64, midY, 1.24, 1.06);
-    applyShoulderLayer(
-      midShoulderRef.current,
-      midUnits,
-      ring * 0.9,
-      scale * 0.48,
-      midY
-    );
-    applyFoothillLayer(midFoothillRef.current, midUnits, ring * 0.9, scale * 0.4, midY);
-    applyCoreLayer(
-      peakCoreRef.current,
-      peakUnits,
-      ring * 1.14,
-      scale * 0.74,
-      peakY,
-      1.18,
-      1.02
-    );
-    applyShoulderLayer(
-      peakShoulderRef.current,
-      peakUnits,
-      ring * 1.14,
-      scale * 0.56,
-      peakY
-    );
-    applyFoothillLayer(peakFoothillRef.current, peakUnits, ring * 1.14, scale * 0.46, peakY);
-  });
-
-  return (
-    <group renderOrder={BTC_MOUNTAIN_RENDER_ORDER}>
-      <group ref={farGroupRef} renderOrder={BTC_MOUNTAIN_RENDER_ORDER}>
-        <instancedMesh
-          ref={farCoreRef}
-          args={[coreGeometry, undefined, BTC_MOUNTAIN_LAYER_FAR_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainFarCore}
-            roughness={0.96}
-            metalness={0.03}
-            emissive={preset.theme.mountainFarCore}
-            emissiveIntensity={0.05}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-        <instancedMesh
-          ref={farShoulderRef}
-          args={[shoulderGeometry, undefined, BTC_MOUNTAIN_LAYER_FAR_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER + 0.01}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainFarShoulder}
-            roughness={0.98}
-            metalness={0.02}
-            emissive={preset.theme.mountainFarShoulder}
-            emissiveIntensity={0.04}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-        <instancedMesh
-          ref={farFoothillRef}
-          args={[shoulderGeometry, undefined, BTC_MOUNTAIN_LAYER_FAR_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER + 0.005}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainFarFoothill}
-            roughness={0.99}
-            metalness={0.01}
-            emissive={preset.theme.mountainFarFoothill}
-            emissiveIntensity={0.035}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-      </group>
-      <group ref={midGroupRef} renderOrder={BTC_MOUNTAIN_RENDER_ORDER + 0.01}>
-        <instancedMesh
-          ref={midCoreRef}
-          args={[coreGeometry, undefined, BTC_MOUNTAIN_LAYER_MID_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER + 0.02}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainMidCore}
-            roughness={0.95}
-            metalness={0.03}
-            emissive={preset.theme.mountainMidCore}
-            emissiveIntensity={0.06}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-        <instancedMesh
-          ref={midShoulderRef}
-          args={[shoulderGeometry, undefined, BTC_MOUNTAIN_LAYER_MID_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER + 0.03}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainMidShoulder}
-            roughness={0.97}
-            metalness={0.02}
-            emissive={preset.theme.mountainMidShoulder}
-            emissiveIntensity={0.05}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-        <instancedMesh
-          ref={midFoothillRef}
-          args={[shoulderGeometry, undefined, BTC_MOUNTAIN_LAYER_MID_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER + 0.025}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainMidFoothill}
-            roughness={0.99}
-            metalness={0.01}
-            emissive={preset.theme.mountainMidFoothill}
-            emissiveIntensity={0.04}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-      </group>
-      <group ref={peakGroupRef} renderOrder={BTC_MOUNTAIN_RENDER_ORDER - 0.02}>
-        <instancedMesh
-          ref={peakCoreRef}
-          args={[coreGeometry, undefined, BTC_MOUNTAIN_LAYER_PEAK_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER - 0.02}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainPeakCore}
-            roughness={0.93}
-            metalness={0.04}
-            emissive={preset.theme.mountainPeakCore}
-            emissiveIntensity={0.07}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-        <instancedMesh
-          ref={peakShoulderRef}
-          args={[shoulderGeometry, undefined, BTC_MOUNTAIN_LAYER_PEAK_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER + 0.04}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainPeakShoulder}
-            roughness={0.96}
-            metalness={0.03}
-            emissive={preset.theme.mountainPeakShoulder}
-            emissiveIntensity={0.06}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-        <instancedMesh
-          ref={peakFoothillRef}
-          args={[shoulderGeometry, undefined, BTC_MOUNTAIN_LAYER_PEAK_COUNT]}
-          frustumCulled={false}
-          renderOrder={BTC_MOUNTAIN_RENDER_ORDER + 0.035}
-        >
-          <meshStandardMaterial
-            color={preset.theme.mountainPeakFoothill}
-            roughness={0.98}
-            metalness={0.02}
-            emissive={preset.theme.mountainPeakFoothill}
-            emissiveIntensity={0.05}
-            flatShading
-            side={DoubleSide}
-          />
-        </instancedMesh>
-      </group>
-    </group>
-  );
-}
-
 type BirdTowerColumns = {
   x: Float32Array;
   z: Float32Array;
@@ -9059,7 +6619,8 @@ function BirdFlock({
   onBirdCountChange?: (count: number) => void;
 }) {
   const { camera, size } = useThree();
-  const meshRef = useRef<ThreeInstancedMesh>(null);
+  const flock = useMemo(() => createBirdFlock(BTC_BIRD_MAX_INSTANCES), []);
+  useEffect(() => flock.dispose, [flock]);
   const towersRef = useRef(towers);
   const cityRadiusRef = useRef(cityRadius);
   const columnsRef = useRef<BirdTowerColumns>({
@@ -9096,20 +6657,7 @@ function BirdFlock({
   const prevXRef = useRef(new Float32Array(BTC_BIRD_MAX_INSTANCES));
   const prevYRef = useRef(new Float32Array(BTC_BIRD_MAX_INSTANCES));
   const prevZRef = useRef(new Float32Array(BTC_BIRD_MAX_INSTANCES));
-  const matrixRef = useRef(new Matrix4());
-  const posRef = useRef(new Vector3());
-  const scaleRef = useRef(new Vector3());
-  const quatRef = useRef(new Quaternion());
-  const upRef = useRef(new Vector3(0, 1, 0));
-
   const columnIndexRef = useRef(new SpatialIndex<number>(16));
-  const geometry = useMemo(() => {
-    const g = new ConeGeometry(0.16, 0.42, 3, 1);
-    g.rotateX(Math.PI * 0.5);
-    g.translate(0, 0, 0.14);
-    return g;
-  }, []);
-  useEffect(() => () => geometry.dispose(), [geometry]);
 
   useEffect(() => {
     towersRef.current = towers;
@@ -9252,8 +6800,6 @@ function BirdFlock({
   }, [onBirdCountChange]);
 
   useFrame(({ clock }, delta) => {
-    const mesh = meshRef.current;
-    if (!mesh) return;
     const nowMs = performance.now();
     const nowSec = clock.getElapsedTime();
     const targetCount = targetCountRef.current;
@@ -9282,11 +6828,6 @@ function BirdFlock({
     const cap = bandCapRef.current;
     const orbitMin = orbitMinRef.current;
     const orbitMax = orbitMaxRef.current;
-    const matrix = matrixRef.current;
-    const pos = posRef.current;
-    const scale = scaleRef.current;
-    const quat = quatRef.current;
-    const up = upRef.current;
     const perspective = camera as { fov?: number };
     const fovDeg = perspective.fov ?? 50;
     const tanHalfFov = Math.tan(MathUtils.degToRad(fovDeg * 0.5));
@@ -9367,74 +6908,23 @@ function BirdFlock({
       prevYRef.current[i] = altitudeRef.current[i];
       prevZRef.current[i] = z;
       const yaw = Math.hypot(vx, vz) > 1e-6 ? Math.atan2(vx, vz) : angleRef.current[i] + Math.PI * 0.5;
-      quat.setFromAxisAngle(up, yaw);
-
-      const flap = Math.sin(nowSec * flapSpeedRef.current[i] + flapPhaseRef.current[i]);
       const distToCam = Math.hypot(camPos.x - x, camPos.y - altitudeRef.current[i], camPos.z - z);
       const worldPerPx = (2 * Math.max(1, distToCam) * tanHalfFov) / viewportHeight;
       const minSizeForScreen = worldPerPx * BTC_BIRD_MIN_SCREEN_PX;
       const birdSize = Math.min(BTC_BIRD_SIZE_DYNAMIC_MAX, Math.max(sizeRef.current[i] * citySizeBoost, minSizeForScreen));
-      const pitchScale = 1 + MathUtils.clamp(vy * BTC_BIRD_PITCH_SCALE_GAIN, -0.06, 0.07);
-      pos.set(x, altitudeRef.current[i], z);
-      scale.set(birdSize * 1.05, birdSize * (0.63 + flap * 0.1) * pitchScale, birdSize * (1.22 + flap * 0.05));
-      matrix.compose(pos, quat, scale);
-      mesh.setMatrixAt(i, matrix);
+      const climb = Math.atan2(vy, Math.max(1e-5, Math.hypot(vx, vz)));
+      const phase = nowSec * flapSpeedRef.current[i] + flapPhaseRef.current[i];
+      flock.pose(i, x, altitudeRef.current[i], z, yaw, climb, speedRef.current[i], birdSize, phase, worldPerPx);
     }
 
-    mesh.count = activeCountRef.current;
-    mesh.instanceMatrix.needsUpdate = true;
+    flock.update(activeCountRef.current);
     if (reportedCountRef.current !== activeCountRef.current) {
       reportedCountRef.current = activeCountRef.current;
       onBirdCountChange?.(activeCountRef.current);
     }
   });
 
-  return (
-    <group>
-      <instancedMesh ref={meshRef} args={[geometry, undefined, BTC_BIRD_MAX_INSTANCES]} renderOrder={BTC_BIRD_RENDER_ORDER} frustumCulled={false}>
-        <meshBasicMaterial
-          color="#fff0d7"
-          transparent
-          opacity={BTC_BIRD_OPACITY}
-          toneMapped={false}
-          side={DoubleSide}
-          depthTest
-          depthWrite={false}
-          blending={AdditiveBlending}
-          polygonOffset
-          polygonOffsetFactor={-1}
-          polygonOffsetUnits={-2}
-        />
-      </instancedMesh>
-    </group>
-  );
-}
-
-function CinematicBackdrop() {
-  const shader = useMemo(
-    () =>
-      new ShaderMaterial({
-        uniforms: {
-          uTop: { value: new Color('#030406') },
-          uHorizon: { value: new Color('#0d0f13') }
-        },
-        vertexShader: SKY_GRADIENT_VERTEX,
-        fragmentShader: SKY_GRADIENT_FRAGMENT,
-        side: BackSide,
-        depthWrite: false,
-        depthTest: false
-      }),
-    []
-  );
-  shader.toneMapped = false;
-  useEffect(() => () => shader.dispose(), [shader]);
-  if (!ENABLE_CINEMATIC_BACKDROP) return null;
-  return (
-    <mesh renderOrder={-10}>
-      <sphereGeometry args={[340, 24, 16]} />
-      <primitive object={shader} attach="material" />
-    </mesh>
-  );
+  return <primitive object={flock.mesh} renderOrder={BTC_BIRD_RENDER_ORDER} />;
 }
 
 function FakeVignettePlane() {
@@ -9661,6 +7151,9 @@ const SandboxScene = memo(function SandboxScene({
     heights.sort((a, b) => a - b);
     return percentileFromSorted(heights, 0.75);
   }, [towers]);
+  const tallestRoof = useMemo(() => tallestTowerSequence == null ? null : {
+    sequence: tallestTowerSequence, x: 0, y: 0, z: 0
+  }, [tallestTowerSequence]);
   const tallestTower = useMemo(
     () => (tallestTowerSequence == null ? null : towers.find((tower) => tower.sequence === tallestTowerSequence) ?? null),
     [tallestTowerSequence, towers]
@@ -9681,7 +7174,6 @@ const SandboxScene = memo(function SandboxScene({
         : null,
     [selectedTower]
   );
-  const flyoverObstacles = useMemo(() => towers.map((tower) => toCinematicFlyoverObstacle(tower)), [towers]);
   const discFocusAnchor = useMemo(
     () =>
       selectedTower
@@ -9813,7 +7305,6 @@ const SandboxScene = memo(function SandboxScene({
     >
       <RenderBatches>
       <color attach="background" args={['#06080c']} />
-      {ENABLE_CINEMATIC_BACKDROP ? <CinematicBackdrop /> : null}
       {topFx ? (
         <MarketMoodLightRig mood={marketMoodTarget} />
       ) : (
@@ -9829,13 +7320,15 @@ const SandboxScene = memo(function SandboxScene({
           <directionalLight position={[-14, 20, -10]} intensity={0.34} color={preset.theme.primary} />
         </>
       )}
-      <MinimalOrbitRig
+      <CityCamera
+        sceneKind="crypto"
         bounds={bounds}
         focusTarget={focusTarget}
         onClearFocusTarget={() => onSelectTowerChange?.(null)}
         onCameraDebug={onCameraDebug}
         flyoverTargets={cinematicFlyoverTargets}
-        flyoverObstacles={flyoverObstacles}
+        flyoverObstacles={towers}
+        flyoverParks={showParksLayer ? parks : undefined}
         flyoverSignal={cinematicFlyoverSignal}
         onFlyoverActiveChange={onCinematicFlyoverActiveChange}
         storyBeatUntilMs={fx.storyBeatUntilMs}
@@ -9894,7 +7387,7 @@ const SandboxScene = memo(function SandboxScene({
             selectedTowerSequence={selectedTowerSequence}
             discFocusAnchorX={discFocusAnchor.x}
             discFocusAnchorZ={discFocusAnchor.z}
-            isTallest={tallestTowerSequence === tower.sequence}
+            tallestRoof={tallestTowerSequence === tower.sequence ? tallestRoof : null}
             onHoverTower={requestHoverTower}
             onSelectTower={requestSelectTower}
             preset={preset}
@@ -9903,16 +7396,18 @@ const SandboxScene = memo(function SandboxScene({
         ))}
       </group>
 
-      {tallestTower && tallestTower.mode !== 'top200' ? (
+      {tallestRoof && tallestTower && tallestTower.mode !== 'top200' ? (
         <TallestBeacon
-          tower={tallestTower}
-          preset={preset}
-          sceneMaxY={bounds.maxY}
+          roof={tallestRoof}
+          outer={preset.theme.beaconOuter}
+          inner={preset.theme.beaconInner}
           focusMode={focusMode}
           isHovered={hoveredTowerSequence === tallestTower.sequence}
         />
       ) : null}
-      <RecordCeremonyLayer ceremonies={recordCeremonies} focusMode={focusMode} sceneMaxY={bounds.maxY} />
+      {ENABLE_RECORD_CEREMONY ? (
+        <RecordCeremonyLayer ceremonies={recordCeremonies} focusMode={focusMode} tallestRoof={tallestRoof} />
+      ) : null}
       {ENABLE_FAKE_VIGNETTE ? <FakeVignettePlane /> : null}
       </RenderBatches>
     </Canvas>
@@ -9997,6 +7492,11 @@ export function BtcSpotBuysSandbox({
     () => (hoveredTowerSequence == null ? null : towers.find((tower) => tower.sequence === hoveredTowerSequence) ?? null),
     [hoveredTowerSequence, towers]
   );
+  const districtMembers = useMemo(() => {
+    if (!hoveredTower) return [];
+    const start = hoveredTower.districtId * DISTRICT_SIZE;
+    return towers.slice(start, start + DISTRICT_SIZE);
+  }, [hoveredTower, towers, active.version]);
 
   const handleResetCamera = () => {
     setHoveredTowerSequence(null);
@@ -10005,6 +7505,8 @@ export function BtcSpotBuysSandbox({
     setCinematicFlyoverActive(false);
     setResetCameraSignal((current) => current + 1);
   };
+
+  const cancelCinematicFlyover = () => setCancelCinematicFlyoverSignal((current) => current + 1);
 
   const handleCinematicFlyover = () => {
     if (!cinematicFlyoverEnabled) return;
@@ -10044,7 +7546,7 @@ export function BtcSpotBuysSandbox({
         cinematicFlyoverTargets={cinematicFlyoverTargets}
         cinematicFlyoverSignal={cinematicFlyoverSignal}
         onCinematicFlyoverActiveChange={setCinematicFlyoverActive}
-        onCinematicFlyoverCancelRequest={() => setCancelCinematicFlyoverSignal((current) => current + 1)}
+        onCinematicFlyoverCancelRequest={cancelCinematicFlyover}
         cancelCinematicFlyoverSignal={cancelCinematicFlyoverSignal}
         resetCameraSignal={resetCameraSignal}
         zoomInCameraSignal={zoomInCameraSignal}
@@ -10053,13 +7555,18 @@ export function BtcSpotBuysSandbox({
         onSelectTowerChange={setSelectedTowerSequence}
         onHoverHudUpdate={setHoverHud}
       />
-      <HoverHudOverlay tower={hoveredTower} preset={preset} hudStore={hoverHudStore} />
+      {hoveredTower && (
+        <HoverHudOverlay store={hoverHudStore} sequence={hoveredTower.sequence} accent={preset.theme.primary}>
+          <TowerHoverCard variant="crypto" tower={hoveredTower} preset={preset} members={districtMembers} />
+        </HoverHudOverlay>
+      )}
       <Web3CitiesUi
         mode={mode}
         cryptoSelection={cryptoSelection}
         onModeChange={onModeChange}
         metricPanel={metricPanel}
         onCinematicFlyover={handleCinematicFlyover}
+        onExitCinematicFlyover={cancelCinematicFlyover}
         cinematicFlyoverEnabled={cinematicFlyoverEnabled}
         cinematicFlyoverActive={cinematicFlyoverActive}
         onResetCamera={handleResetCamera}
