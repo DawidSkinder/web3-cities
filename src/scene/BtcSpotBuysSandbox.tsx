@@ -49,7 +49,6 @@ import { useTopCoinsStore } from '../data/topCoins/topCoinsStore';
 import type { TopCoinsSnapshot } from '../data/topCoins/types';
 import { useBlockEventStore } from '../data/trades/blockEventStore';
 import type { BlockEvent } from '../data/trades/types';
-import type { CryptoCityMode } from '../lib/cityMode';
 import { isCryptoCityMode } from '../lib/cityMode';
 import type { CityMode } from '../lib/cityMode';
 import { deriveBtcCityMetrics } from '../ui/cityMetrics';
@@ -7417,12 +7416,10 @@ const SandboxScene = memo(function SandboxScene({
 export function BtcSpotBuysSandbox({
   mode,
   preset,
-  cryptoSelection,
   onModeChange
 }: {
   mode: CityMode;
   preset: CryptoCityPreset;
-  cryptoSelection: CryptoCityMode;
   onModeChange?: (nextMode: CityMode) => void;
 }) {
   const { events } = useBlockEventStore();
@@ -7562,7 +7559,6 @@ export function BtcSpotBuysSandbox({
       )}
       <Web3CitiesUi
         mode={mode}
-        cryptoSelection={cryptoSelection}
         onModeChange={onModeChange}
         metricPanel={metricPanel}
         onCinematicFlyover={handleCinematicFlyover}

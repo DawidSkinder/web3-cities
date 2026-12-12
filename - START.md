@@ -13,6 +13,7 @@ Run commands in the repository root with Node.js and npm installed. The deployme
 - For tower geometry, windows, cars, parks, birds and mountains, run `node --test tests/cityVisuals.test.mjs`.
 - For tower hover card data, district maps and positioning, run `node --test tests/tower-hover-card.test.mjs`.
 - For data panels, market breadth and one-minute flow buckets, run `node --test tests/city-metrics.test.mjs`.
+- For keyboard navigation in the city selector, run `node --test tests/city-picker.test.mjs`.
 - For both cinematic camera paths, run `node --test tests/cinematic-flyover.test.mjs`.
 - For the full suite, TypeScript check and production build, run `npm test && npm run build`.
 - To inspect that build locally, run `npm run preview` and open the address it prints. Use Ctrl+C to stop it.

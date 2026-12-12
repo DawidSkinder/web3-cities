@@ -49,7 +49,6 @@ import { useTopCoinsStore } from '../data/topCoins/topCoinsStore';
 import type { TopCoinsSnapshot } from '../data/topCoins/types';
 import { useBlockEventStore } from '../data/trades/blockEventStore';
 import type { BlockEvent } from '../data/trades/types';
-import type { CryptoCityMode } from '../lib/cityMode';
 import type { CityMode } from '../lib/cityMode';
 import { deriveMarketCityMetrics } from '../ui/cityMetrics';
 import { Web3CitiesUi } from '../ui/Web3CitiesUi';
@@ -7721,10 +7720,8 @@ const SandboxScene = memo(function SandboxScene({
 });
 
 export function TopCoinsSkylineSandbox({
-  cryptoSelection,
   onModeChange
 }: {
-  cryptoSelection: CryptoCityMode;
   onModeChange?: (nextMode: CityMode) => void;
 }) {
   const mode: CityMode = 'top200';
@@ -7869,7 +7866,6 @@ export function TopCoinsSkylineSandbox({
       )}
       <Web3CitiesUi
         mode={mode}
-        cryptoSelection={cryptoSelection}
         onModeChange={onModeChange}
         metricPanel={metricPanel}
         onCinematicFlyover={handleCinematicFlyover}

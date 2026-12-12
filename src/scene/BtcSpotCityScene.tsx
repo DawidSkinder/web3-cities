@@ -22,13 +22,13 @@ export function BtcSpotCityScene({ mode, cryptoSelection, onModeChange }: {
   const preset = getCryptoCityPreset(isCryptoCityMode(mode) ? mode : cryptoSelection);
   return (
     <Suspense fallback={
-      <Web3CitiesUi mode={mode} cryptoSelection={cryptoSelection} onModeChange={onModeChange}
+      <Web3CitiesUi mode={mode} onModeChange={onModeChange}
         metricPanel={isCryptoCityMode(mode) ? deriveBtcCityMetrics({ towers: [], events: [], preset }) : deriveMarketCityMetrics(null)}
         cinematicFlyoverEnabled={false} />
     }>
       {isCryptoCityMode(mode)
-        ? <CryptoCity mode={mode} preset={preset} cryptoSelection={cryptoSelection} onModeChange={onModeChange} />
-        : <MarketCity cryptoSelection={cryptoSelection} onModeChange={onModeChange} />}
+        ? <CryptoCity mode={mode} preset={preset} onModeChange={onModeChange} />
+        : <MarketCity onModeChange={onModeChange} />}
     </Suspense>
   );
 }

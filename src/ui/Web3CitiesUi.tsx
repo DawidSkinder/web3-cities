@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { CRYPTO_CITY_MODES, isCryptoCityMode } from '../lib/cityMode';
-import type { CryptoCityMode } from '../lib/cityMode';
+import { CityPicker } from './city-picker/city-picker';
 import type { CityMode } from '../lib/cityMode';
 import { CRYPTO_CITY_PRESETS } from '../data/cryptoCity/presets';
 import type { UiMetricPanel } from './cityMetrics';
@@ -80,16 +79,6 @@ function FlyoverIcon() {
   );
 }
 
-function HamburgerIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" className="web3-ui__glyph">
-      <line x1="5" y1="7" x2="19" y2="7" />
-      <line x1="5" y1="12" x2="19" y2="12" />
-      <line x1="5" y1="17" x2="19" y2="17" />
-    </svg>
-  );
-}
-
 function InformationIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true" className="web3-ui__glyph">
@@ -125,14 +114,6 @@ function ZoomInIcon() {
       <line x1="7.75" y1="10.5" x2="13.25" y2="10.5" />
       <line x1="10.5" y1="7.75" x2="10.5" y2="13.25" />
       <line x1="15.2" y1="15.2" x2="20" y2="20" />
-    </svg>
-  );
-}
-
-function ChevronDownIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" className="web3-ui__tab-chevron">
-      <polyline points="6 9 12 15 18 9" />
     </svg>
   );
 }
@@ -173,7 +154,6 @@ function detectDesktopSafari() {
 
 export function Web3CitiesUi({
   mode,
-  cryptoSelection,
   onModeChange,
   metricPanel,
   onCinematicFlyover,
@@ -185,7 +165,6 @@ export function Web3CitiesUi({
   onZoomIn
 }: {
   mode: CityMode;
-  cryptoSelection: CryptoCityMode;
   onModeChange?: (nextMode: CityMode) => void;
   metricPanel: UiMetricPanel;
   onCinematicFlyover?: () => void;
@@ -202,22 +181,15 @@ export function Web3CitiesUi({
     typeof window !== 'undefined' ? window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT_PX}px)`).matches : false
   );
   const [isDesktopSafari, setIsDesktopSafari] = useState(() => detectDesktopSafari());
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [brandInfoOpen, setBrandInfoOpen] = useState(false);
   const [mobileNoticeVisible, setMobileNoticeVisible] = useState(false);
-  const [cryptoMenuOpen, setCryptoMenuOpen] = useState(false);
   const controlsRef = useRef<HTMLDivElement | null>(null);
-  const mobileMenuRef = useRef<HTMLDivElement | null>(null);
-  const desktopActionsRef = useRef<HTMLDivElement | null>(null);
   const hasShownMobileNoticeRef = useRef(false);
   const modeCopy = MODE_COPY[mode];
-  const currentCryptoLabel = MODE_COPY[cryptoSelection].title;
-  const currentCryptoLabelUpper = currentCryptoLabel.toUpperCase();
 
   useEffect(() => {
     setHoverPopover(null);
     setPinnedPopover(null);
-    setCryptoMenuOpen(false);
   }, [mode, cinematicFlyoverActive]);
 
   useEffect(() => {
@@ -267,38 +239,9 @@ export function Web3CitiesUi({
     }
 
     if (!isMobile) {
-      setMobileMenuOpen(false);
       setMobileNoticeVisible(false);
     }
   }, [isMobile]);
-
-  useEffect(() => {
-    if (!isMobile || !mobileMenuOpen) return;
-
-    const handlePointerDown = (event: PointerEvent) => {
-      if (mobileMenuRef.current?.contains(event.target as Node)) return;
-      setMobileMenuOpen(false);
-    };
-
-    document.addEventListener('pointerdown', handlePointerDown);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown);
-    };
-  }, [isMobile, mobileMenuOpen]);
-
-  useEffect(() => {
-    if (isMobile || !cryptoMenuOpen) return;
-
-    const handlePointerDown = (event: PointerEvent) => {
-      if (desktopActionsRef.current?.contains(event.target as Node)) return;
-      setCryptoMenuOpen(false);
-    };
-
-    document.addEventListener('pointerdown', handlePointerDown);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown);
-    };
-  }, [cryptoMenuOpen, isMobile]);
 
   const openPopover = pinnedPopover ?? hoverPopover;
 
@@ -325,13 +268,6 @@ export function Web3CitiesUi({
       }
     }
     setMobileNoticeVisible(false);
-  };
-
-  const handleModeSelection = (nextMode: CityMode) => {
-    setCryptoMenuOpen(false);
-    setMobileMenuOpen(false);
-    if (nextMode === mode) return;
-    onModeChange?.(nextMode);
   };
 
   return (
@@ -396,108 +332,7 @@ export function Web3CitiesUi({
       </section>
 
       <section className="web3-ui__corner web3-ui__corner--top-right">
-        {isMobile ? (
-          <div ref={mobileMenuRef} className="web3-ui__mobile-menu-wrap">
-            <button
-              type="button"
-              className="web3-ui__help-trigger web3-ui__mobile-menu-button"
-              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
-              aria-expanded={mobileMenuOpen}
-              aria-controls="mobile-navigation-panel"
-              onClick={() => setMobileMenuOpen((current) => !current)}
-            >
-              <HamburgerIcon />
-            </button>
-
-            {mobileMenuOpen ? (
-              <div id="mobile-navigation-panel" className="web3-ui__panel web3-ui__panel--mobile-menu">
-                <div className="web3-ui__nav-stack">
-                  <div className="web3-ui__tabs-wrap">
-                    <div className="web3-ui__tabs" aria-label="City modes">
-                      <button
-                        type="button"
-                        aria-pressed={mode === 'top200'}
-                        className={`web3-ui__tab${mode === 'top200' ? ' is-active' : ''}`}
-                        onClick={() => handleModeSelection('top200')}
-                      >
-                        Market City
-                      </button>
-                      <button
-                        type="button"
-                        aria-expanded={cryptoMenuOpen}
-                        className={`web3-ui__tab web3-ui__tab--select${isCryptoCityMode(mode) ? ' is-active' : ''}`}
-                        onClick={() => setCryptoMenuOpen((current) => !current)}
-                      >
-                        <span className="web3-ui__tab-select-copy">
-                          <span>Crypto City</span>
-                          <span className="web3-ui__tab-detail">{currentCryptoLabelUpper}</span>
-                        </span>
-                        <ChevronDownIcon />
-                      </button>
-                    </div>
-                    {cryptoMenuOpen ? (
-                      <div className="web3-ui__tab-menu web3-ui__tab-menu--overlay" role="listbox" aria-label="Crypto City options">
-                        {CRYPTO_CITY_MODES.map((cryptoMode) => (
-                          <button
-                            key={cryptoMode}
-                            type="button"
-                            className={`web3-ui__tab-option${cryptoSelection === cryptoMode ? ' is-active' : ''}`}
-                            onClick={() => handleModeSelection(cryptoMode)}
-                          >
-                            {CRYPTO_CITY_PRESETS[cryptoMode].selectorLabel}
-                          </button>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <div ref={desktopActionsRef} className="web3-ui__panel web3-ui__panel--actions">
-            <div className="web3-ui__nav-stack">
-              <div className="web3-ui__tabs-wrap">
-                <div className="web3-ui__tabs" aria-label="City modes">
-                  <button
-                    type="button"
-                    aria-pressed={mode === 'top200'}
-                    className={`web3-ui__tab${mode === 'top200' ? ' is-active' : ''}`}
-                    onClick={() => handleModeSelection('top200')}
-                  >
-                    Market City
-                  </button>
-                  <button
-                    type="button"
-                    aria-expanded={cryptoMenuOpen}
-                    className={`web3-ui__tab web3-ui__tab--select${isCryptoCityMode(mode) ? ' is-active' : ''}`}
-                    onClick={() => setCryptoMenuOpen((current) => !current)}
-                  >
-                    <span className="web3-ui__tab-select-copy">
-                      <span>Crypto City</span>
-                      <span className="web3-ui__tab-detail">{currentCryptoLabelUpper}</span>
-                    </span>
-                    <ChevronDownIcon />
-                  </button>
-                </div>
-                {cryptoMenuOpen ? (
-                  <div className="web3-ui__tab-menu web3-ui__tab-menu--overlay" role="listbox" aria-label="Crypto City options">
-                    {CRYPTO_CITY_MODES.map((cryptoMode) => (
-                      <button
-                        key={cryptoMode}
-                        type="button"
-                        className={`web3-ui__tab-option${cryptoSelection === cryptoMode ? ' is-active' : ''}`}
-                        onClick={() => handleModeSelection(cryptoMode)}
-                      >
-                        {CRYPTO_CITY_PRESETS[cryptoMode].selectorLabel}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-          </div>
-        )}
+        <CityPicker mode={mode} onModeChange={onModeChange} flying={cinematicFlyoverActive} />
       </section>
 
       <section className="web3-ui__corner web3-ui__corner--bottom-left">

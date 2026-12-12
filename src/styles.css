@@ -148,7 +148,9 @@ canvas {
 .web3-ui__corner--top-right {
   top: var(--ui-safe);
   right: var(--ui-safe);
-  width: min(460px, calc(100vw - var(--ui-safe) * 2));
+  display: grid;
+  justify-items: end;
+  gap: 8px;
   animation-delay: 0.12s;
   z-index: 30;
 }
@@ -225,13 +227,6 @@ canvas {
 }
 
 .web3-ui__panel--mode {
-  overflow: visible;
-}
-
-.web3-ui__panel--actions {
-  padding: var(--ui-top-panel-padding);
-  display: grid;
-  gap: 10px;
   overflow: visible;
 }
 
@@ -343,7 +338,6 @@ canvas {
 }
 
 .web3-ui__body,
-.web3-ui__tab,
 .web3-ui__help-trigger,
 .web3-ui__popover-title,
 .web3-ui__popover-key,
@@ -365,25 +359,6 @@ canvas {
   max-width: 46ch;
 }
 
-.web3-ui__tabs {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.web3-ui__nav-stack {
-  position: relative;
-  display: grid;
-  gap: 10px;
-  z-index: 2;
-}
-
-.web3-ui__tabs-wrap {
-  position: relative;
-  z-index: 3;
-}
-
-.web3-ui__tab,
 .web3-ui__help-trigger {
   border: 1px solid transparent;
   transition:
@@ -392,152 +367,6 @@ canvas {
     color 180ms ease,
     transform 180ms ease,
     opacity 180ms ease;
-}
-
-.web3-ui__tab {
-  appearance: none;
-  min-height: var(--ui-top-control-height);
-  border-radius: 12px;
-  border-color: rgba(241, 192, 142, 0.12);
-  background: rgba(255, 255, 255, 0.025);
-  color: var(--ui-text-secondary);
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.web3-ui__tab--select {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 0 12px;
-}
-
-.web3-ui__tab-select-copy {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  white-space: nowrap;
-}
-
-.web3-ui__tab-detail {
-  color: var(--ui-text-secondary);
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.web3-ui__tab-chevron {
-  width: 12px;
-  height: 12px;
-  flex: 0 0 auto;
-  opacity: 0.72;
-  fill: none;
-  stroke: currentColor;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 2;
-  transition:
-    transform 180ms ease,
-    opacity 180ms ease;
-}
-
-.web3-ui__tab--select[aria-expanded='true'] .web3-ui__tab-chevron {
-  opacity: 1;
-  transform: rotate(180deg);
-}
-
-.web3-ui__tab.is-active {
-  border-color: var(--ui-panel-border-strong);
-  background:
-    linear-gradient(180deg, rgba(242, 184, 126, 0.16), rgba(242, 184, 126, 0.08)),
-    rgba(255, 255, 255, 0.03);
-  color: var(--ui-text-primary);
-  box-shadow: 0 0 16px rgba(225, 151, 87, 0.1);
-}
-
-.web3-ui__tab.is-active .web3-ui__tab-detail {
-  color: rgba(252, 245, 235, 0.78);
-}
-
-.web3-ui__tab-menu {
-  display: grid;
-  gap: 8px;
-  padding: 4px 0 0;
-}
-
-.web3-ui__tab-menu--overlay {
-  position: absolute;
-  top: calc(100% + 10px);
-  left: 0;
-  right: 0;
-  z-index: 8;
-  padding: 10px;
-  border-radius: 16px;
-  border: 1px solid rgba(241, 192, 142, 0.16);
-  background:
-    linear-gradient(180deg, rgba(20, 16, 14, 0.96), rgba(10, 10, 10, 0.94)),
-    linear-gradient(135deg, rgba(196, 133, 79, 0.06), rgba(255, 255, 255, 0.02));
-  box-shadow:
-    0 14px 32px rgba(0, 0, 0, 0.42),
-    0 0 0 1px rgba(255, 240, 220, 0.03) inset;
-  backdrop-filter: blur(var(--ui-blur));
-  -webkit-backdrop-filter: blur(var(--ui-blur));
-  max-height: min(360px, calc(100vh - 140px));
-  overflow-y: auto;
-}
-
-.web3-ui__tab-option {
-  appearance: none;
-  width: 100%;
-  min-height: 40px;
-  border-radius: 12px;
-  border: 1px solid rgba(241, 192, 142, 0.12);
-  background: rgba(255, 255, 255, 0.025);
-  color: var(--ui-text-secondary);
-  font-size: 12px;
-  text-align: left;
-  padding: 0 12px;
-  cursor: pointer;
-  transition:
-    border-color 180ms ease,
-    background-color 180ms ease,
-    color 180ms ease,
-    transform 180ms ease;
-}
-
-.web3-ui__tab-option.is-active {
-  border-color: var(--ui-panel-border-strong);
-  background:
-    linear-gradient(180deg, rgba(242, 184, 126, 0.12), rgba(242, 184, 126, 0.06)),
-    rgba(255, 255, 255, 0.025);
-  color: var(--ui-text-primary);
-}
-
-.web3-ui__mobile-menu-wrap {
-  position: relative;
-  pointer-events: auto;
-  z-index: 32;
-}
-
-.web3-ui__mobile-menu-button {
-  min-width: 42px;
-  height: 42px;
-  justify-content: center;
-  padding: 0 12px;
-}
-
-.web3-ui__panel--mobile-menu {
-  position: absolute;
-  top: calc(100% + 10px);
-  right: 0;
-  width: min(420px, calc(100vw - var(--ui-safe) * 2));
-  padding: 16px;
-  display: grid;
-  gap: 14px;
-  overflow: visible;
-  z-index: 34;
 }
 
 .web3-ui__controls {
@@ -643,8 +472,6 @@ canvas {
   line-height: 1.4;
 }
 
-.web3-ui__tab:hover,
-.web3-ui__tab-option:hover,
 .web3-ui__help-trigger:hover {
   border-color: rgba(241, 192, 142, 0.3);
   color: var(--ui-text-primary);
@@ -665,14 +492,10 @@ canvas {
   box-shadow: none;
 }
 
-.web3-ui__tab:hover,
-.web3-ui__tab-option:hover,
 .web3-ui__help-trigger:hover {
   background: rgba(255, 255, 255, 0.05);
 }
 
-.web3-ui__tab:focus-visible,
-.web3-ui__tab-option:focus-visible,
 .web3-ui__help-trigger:focus-visible,
 .web3-ui__credit a:focus-visible {
   outline: none;
@@ -731,9 +554,6 @@ canvas {
     width: min(360px, calc(50vw - var(--ui-safe) * 2));
   }
 
-  .web3-ui__corner--top-right {
-    width: min(420px, calc(100vw - var(--ui-safe) * 2));
-  }
 
   .web3-ui__corner--bottom-left {
     width: min(380px, calc(50vw - var(--ui-safe) * 2));
@@ -778,10 +598,6 @@ canvas {
   .web3-ui__corner--bottom-right {
     width: min(320px, calc(50vw - var(--ui-safe) * 1.5));
   }
-
-  .web3-ui__corner--top-right {
-    width: min(400px, calc(100vw - var(--ui-safe) * 2));
-  }
 }
 
 @media (max-width: 640px) {
@@ -793,17 +609,10 @@ canvas {
     top: var(--ui-safe);
     left: var(--ui-safe);
     right: auto;
-    width: calc(100vw - var(--ui-safe) * 2 - 54px);
+    width: calc(100vw - var(--ui-safe) * 2 - var(--picker-width) - 8px);
   }
 
   .web3-ui__corner--top-right {
-    top: calc(var(--ui-safe) + 13px);
-    left: auto;
-    right: var(--ui-safe);
-    width: auto;
-    display: flex;
-    align-items: center;
-    height: 42px;
     z-index: 40;
   }
 
@@ -847,16 +656,6 @@ canvas {
   .web3-ui__body.web3-ui__credit {
     font-size: clamp(9px, calc(4.5vw - 5.5px), 12px);
     letter-spacing: -0.01em;
-  }
-
-  .web3-ui__tabs {
-    grid-template-columns: 1fr;
-  }
-
-  .web3-ui__tab-menu--overlay {
-    max-height: min(300px, calc(100vh - 280px));
-    overflow-y: auto;
-    overscroll-behavior: contain;
   }
 
   .web3-ui__panel--mode {
@@ -917,7 +716,6 @@ canvas {
     line-height: 1.4;
   }
 
-  .web3-ui__tab,
   .web3-ui__help-trigger {
     min-height: 42px;
   }
