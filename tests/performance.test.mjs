@@ -30,17 +30,29 @@ test('frame store notifies only its subscribers and releases them on unmount', (
 });
 
 const { solveTopCoinsLayout } = loadTypescript('src/scene/topCoinsLayout.ts');
+const { solveOriginalLayout } = loadTypescript('tests/fixtures/market-layout-reference.ts');
 for (const fixture of JSON.parse(fs.readFileSync('tests/fixtures/market-layout.json', 'utf8'))) {
   test(`worker solver preserves original layout: ${fixture.name}`, () => {
     const result = solveTopCoinsLayout(structuredClone(fixture.nodes), fixture.hasExisting);
+    // Hundreds of crowded collision passes amplify tiny platform math differences.
+    // Compare every coordinate to the pre-worker code on the same runtime.
+    const original = solveOriginalLayout(structuredClone(fixture.nodes), fixture.hasExisting);
+    assert.equal(result.targets.size, fixture.result.targets.length);
     assert.equal(result.layoutIters, fixture.result.layoutIters);
     assert.equal(result.overlapFix, fixture.result.overlapFix);
     assert.ok(Math.abs(result.cityRadius - fixture.result.cityRadius) < 1e-10);
+    assert.ok(Math.abs(result.minSeparation - original.minSeparation) < 1e-10);
+    // Retain the recorded positions as a second check on the baseline platform
+    // and for the smaller fixtures that are stable across platforms.
+    const checkRecorded = fixture.nodes.length < 150 || (process.platform === 'darwin' && process.arch === 'arm64');
     for (const [symbol, target] of fixture.result.targets) {
       const actual = result.targets.get(symbol);
+      const expected = original.targets.get(symbol);
       assert.equal(actual.districtId, target.districtId);
-      assert.ok(Math.abs(actual.x - target.x) < 1e-10, symbol + ' x');
-      assert.ok(Math.abs(actual.z - target.z) < 1e-10, symbol + ' z');
+      for (const axis of ['x', 'z']) {
+        assert.ok(Math.abs(actual[axis] - expected[axis]) < 1e-10, `${symbol} ${axis} vs original`);
+        if (checkRecorded) assert.ok(Math.abs(actual[axis] - target[axis]) < 1e-10, `${symbol} ${axis} vs recording`);
+      }
     }
   });
 }
