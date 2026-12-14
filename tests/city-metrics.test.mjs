@@ -48,7 +48,8 @@ test('constant flow never spikes during warmup or after a connection gap', () =>
   assert.match(mock.microcopy, /Simulated/);
   assert.equal(mock.trend, 'Gathering data');
   assert.match(panelFor(events).microcopy, /Live Bitcoin/);
-  assert.match(panelFor([]).microcopy, /Connecting/);
+  assert.match(panelFor([]).microcopy, /Waiting for a trade/);
+  assert.match(panelFor([], null).microcopy, /Connecting/);
 });
 
 test('a verified empty minute, a quiet pair and a true surge are distinct', () => {
@@ -148,4 +149,21 @@ test('Market labels use the snapshot time and only highlight assets in the volum
     assert.equal(panel.skylineIds.length, 9);
     panel.skylineIds.forEach((id, i) => assert.equal(items.find(t => t.symbol === id).quoteVolume, panel.skyline[i]));
   }
+});
+
+test('small markets reflect relative changes and mark unverified intervals', () => {
+  const events = windows([...Array(20).fill(100), ...Array(20).fill(10)]);
+  assert.equal(panelFor(events).trend, 'Down');
+  assert.equal(panelFor(events).change, '90%');
+  const gap = panelFor(events, { ...feed, incomplete: true, timestamp: nowMs - 9000 });
+  assert.match(gap.microcopy, /incomplete/);
+  assert.equal(gap.flow, '—');
+  assert.equal(gap.trend, 'Gathering data');
+});
+
+test('the session value remains independent of visible lots and includes small real trades exactly', () => {
+  const panel = deriveBtcCityMetrics({ towers: [{ usdNotional: 0.25, btcVolume: 1, sequence: 500 }],
+    sessionTotal: 89.25, events: [], preset, nowMs });
+  assert.equal(panel.total, '$89.25');
+  assert.equal(panel.largest, '$0.25');
 });

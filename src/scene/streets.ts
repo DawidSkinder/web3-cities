@@ -1,10 +1,10 @@
-type Lot = { sequence: number; x: number; z: number; footprintX: number; footprintZ: number };
+type Lot = { sequence: number; lotSequence?: number; x: number; z: number; footprintX: number; footprintZ: number };
 type Street = { aSequence: number; bSequence: number; length: number; midX: number; midZ: number; yaw: number };
 
 // Paint up to each lot entrance. The source endpoints and traffic stay unchanged.
 // aSequence and bSequence are sorted by ID, not necessarily by travel direction.
 export function streetSurfaces<T extends Street>(towers: Lot[], streets: T[]) {
-  const lots = new Map(towers.map(t => [t.sequence, t]));
+  const lots = new Map(towers.map(t => [t.lotSequence ?? t.sequence, t]));
   return streets.map(street => {
     const a = lots.get(street.aSequence), b = lots.get(street.bSequence);
     if (!a || !b) return street;

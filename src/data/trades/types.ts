@@ -1,8 +1,8 @@
 export type TradeSide = 'buy' | 'sell';
 export type TradeSource = 'binance' | 'mock';
-export type TradeFeedMode = 'live' | 'mock' | 'auto';
+export type TradeFeedMode = 'live' | 'mock';
 export type TradeTransport = 'ws' | 'rest' | 'mock';
-export type TradeIdKind = 'trade' | 'aggTrade' | 'mock';
+export type TradeIdKind = 'aggTrade' | 'mock';
 
 export interface NormalizedTrade {
   id: number;
@@ -23,6 +23,8 @@ export interface NormalizedTrade {
 export type FeedState =
   | 'connecting'
   | 'connected'
+  | 'recovering'
+  | 'gap'
   | 'reconnecting'
   | 'disconnected'
   | 'stopped'
@@ -32,20 +34,15 @@ export interface FeedStatusEvent {
   source: TradeSource;
   state: FeedState;
   timestamp: number;
-  attempt?: number;
-  delayMs?: number;
-  code?: number;
+  incomplete?: boolean;
   reason?: string;
   message?: string;
-  channel?: 'ws' | 'rest' | 'mock';
-  backfillPhase?: 'started' | 'completed' | 'failed';
-  backfillTradesDelta?: number;
-  backfillTradesTotal?: number;
-  backfillUsedFromId?: boolean;
 }
 
 export interface FeedHandlers {
   onTrade: (trade: NormalizedTrade) => void;
+  onDuplicate?: (trade: NormalizedTrade) => void;
+  onConfirmedThrough?: (timestamp: number) => void;
   onStatus?: (event: FeedStatusEvent) => void;
 }
 

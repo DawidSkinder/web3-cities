@@ -1,515 +1,268 @@
 import type { FeedHandlers, FeedStatusEvent, NormalizedTrade, TradeFeed } from './types';
 
-type BinanceTradeMessage = {
-  e?: string;
-  E?: number;
-  s?: string;
-  t?: number;
-  p?: string;
-  q?: string;
-  T?: number;
-  m?: boolean;
-};
+const PAGE_SIZE = 1000;
+const MAX_PENDING = 10 * PAGE_SIZE;
+const CHECK_SILENCE_MS = 15_000;
+const REQUEST_BUDGET_MS = 8000;
 
-type BinanceAggTradeMessage = {
-  a?: number;
-  p?: string;
-  q?: string;
-  f?: number;
-  l?: number;
-  T?: number;
-  m?: boolean;
-};
+// The socket and REST must use the same identity. A raw trade can be only
+// part of an aggregate, so subtracting overlapping raw IDs loses precision.
+type AggregateTrade = NormalizedTrade & { rawTradeIdStart: number; rawTradeIdEnd: number };
 
-type BackfillRequest = {
-  fromId?: number;
-  startTime?: number;
-  endTime?: number;
-  limit?: number;
-};
-
-type BinanceTradeFeedConfig = {
-  symbol: string;
-};
-
-const BINANCE_TRADE_WS_BASE = 'wss://stream.binance.com:9443/ws';
-const BINANCE_AGG_TRADES_REST = 'https://api.binance.com/api/v3/aggTrades';
-const BACKFILL_LIMIT = 1000;
-const BACKFILL_MAX_TRADES = 10_000;
-const BACKFILL_OVERLAP_GUARD_MS = 750;
+function normalize(input: unknown, transport: 'rest' | 'ws', symbol: string): AggregateTrade | null {
+  if (!input || typeof input !== 'object') return null;
+  const row = input as Record<string, unknown>;
+  if (transport === 'ws' && (row.s !== symbol || row.e !== 'aggTrade')) return null;
+  const { a, f, l, T, m, p, q } = row;
+  if (typeof a !== 'number' || typeof f !== 'number' || typeof l !== 'number' || typeof T !== 'number' ||
+      ![a, f, l, T].every(Number.isSafeInteger) || a < 0 || f < 0 || l < f || T <= 0 ||
+      typeof m !== 'boolean' || typeof p !== 'string' || typeof q !== 'string' ||
+      !(+p > 0 && +q > 0 && Number.isFinite(+p * +q))) return null;
+  const side = m ? 'sell' : 'buy';
+  return {
+    id: a, idKind: 'aggTrade', timestamp: T, price: +p, quantity: +q, isBuyerMaker: m,
+    aggressorSide: side, side, source: 'binance', transport, rawTradeIdStart: f, rawTradeIdEnd: l
+  };
+}
 
 export class BinanceTradeFeed implements TradeFeed {
   readonly source = 'binance' as const;
   private readonly symbol: string;
-  private readonly tradeWsUrl: string;
-
   private ws: WebSocket | null = null;
   private handlers: FeedHandlers | null = null;
-  private stopped = true;
-  private reconnectTimer: number | null = null;
-  private inactivityTimer: number | null = null;
-  private reconnectAttempt = 0;
-  private lastMessageAt = 0;
-  private disconnectDetectedAt = 0;
+  private timer?: number;
+  private request?: AbortController;
+  private attempt = 0;
+  private state?: FeedStatusEvent['state'];
+  private last: AggregateTrade | null = null;
+  private openedAt = 0;
+  private lastActivity = 0;
+  private quiet = false;
+  private pending = new Map<number, AggregateTrade>();
 
-  private connectedOnce = false;
-  private backfillInFlight = false;
-  private backfillRunToken = 0;
-  private backfillTradesTotal = 0;
-
-  private lastSeenTradeTimestamp = 0;
-  private lastSeenRawTradeId: number | null = null;
-  private lastSeenAggTradeId: number | null = null;
-
-  constructor(config: BinanceTradeFeedConfig) {
-    this.symbol = config.symbol.trim().toUpperCase();
-    this.tradeWsUrl = `${BINANCE_TRADE_WS_BASE}/${this.symbol.toLowerCase()}@trade`;
+  constructor({ symbol }: { symbol: string }) {
+    this.symbol = symbol.trim().toUpperCase();
   }
 
   start(handlers: FeedHandlers) {
     this.stop();
     this.handlers = handlers;
-    this.stopped = false;
-    this.reconnectAttempt = 0;
-    this.lastMessageAt = 0;
-    this.disconnectDetectedAt = 0;
-    this.connectedOnce = false;
-    this.backfillInFlight = false;
-    this.backfillRunToken += 1;
-    this.backfillTradesTotal = 0;
-    this.lastSeenTradeTimestamp = 0;
-    this.lastSeenRawTradeId = null;
-    this.lastSeenAggTradeId = null;
+    this.state = undefined;
+    this.attempt = 0;
+    this.openedAt = 0;
+    this.last = null;
+    this.quiet = false;
     this.connect();
+    window.addEventListener('online', this.onReturn);
+    window.addEventListener('pageshow', this.onReturn);
+    document.addEventListener('visibilitychange', this.onReturn);
   }
 
   stop() {
-    this.stopped = true;
-    this.clearTimers();
-    this.backfillInFlight = false;
-    this.backfillRunToken += 1;
+    this.handlers = null;
+    this.release();
+    this.pending.clear();
+    window.removeEventListener('online', this.onReturn);
+    window.removeEventListener('pageshow', this.onReturn);
+    document.removeEventListener('visibilitychange', this.onReturn);
+  }
 
+  private status(state: FeedStatusEvent['state'], reason?: string) {
+    if (state === this.state && !reason) return;
+    this.state = state;
+    this.handlers?.onStatus?.({ source: this.source, state, timestamp: Date.now(), reason });
+  }
+
+  private release() {
+    window.clearTimeout(this.timer);
+    this.request?.abort();
+    this.request = undefined;
     const ws = this.ws;
     this.ws = null;
-
     if (ws) {
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      try {
-        ws.close();
-      } catch {
-        // Ignore close errors during teardown.
-      }
+      ws.onopen = ws.onclose = ws.onmessage = ws.onerror = null;
+      ws.close();
     }
-
-    this.emitStatus({ state: 'stopped', message: 'feed stopped' });
   }
+
+  private reconnect = () => {
+    this.release();
+    if (!this.handlers) return;
+    this.status('reconnecting');
+    const delay = Math.min(30_000, 1000 * 2 ** Math.min(this.attempt++, 5));
+    this.timer = window.setTimeout(() => this.connect(), delay + Math.random() * 500);
+  };
 
   private connect() {
-    if (this.stopped) {
-      return;
-    }
-
-    this.emitStatus({
-      state: this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
-      attempt: this.reconnectAttempt,
-      channel: 'ws'
-    });
-
-    let ws: WebSocket;
+    this.status(this.openedAt || this.attempt ? 'reconnecting' : 'connecting');
+    let socket: WebSocket;
     try {
-      ws = new WebSocket(this.tradeWsUrl);
-    } catch (error) {
-      this.emitStatus({
-        state: 'disconnected',
-        message: error instanceof Error ? error.message : 'websocket construction failed',
-        channel: 'ws'
-      });
-      this.disconnectDetectedAt = Date.now();
-      this.scheduleReconnect('constructor');
+      socket = new WebSocket(`wss://stream.binance.com:9443/ws/${this.symbol.toLowerCase()}@aggTrade`);
+    } catch {
+      this.reconnect();
       return;
     }
-
-    this.ws = ws;
-
-    ws.onopen = () => {
-      if (this.ws !== ws || this.stopped) {
-        return;
-      }
-
-      const shouldBackfill = this.connectedOnce && this.lastSeenTradeTimestamp > 0;
-      const reconnectOpenedAtMs = Date.now();
-      this.connectedOnce = true;
-      this.reconnectAttempt = 0;
-      this.lastMessageAt = reconnectOpenedAtMs;
-      this.emitStatus({ state: 'connected', channel: 'ws' });
-      this.scheduleInactivityCheck();
-
-      if (shouldBackfill) {
-        void this.runReconnectBackfill(reconnectOpenedAtMs);
+    this.ws = socket;
+    this.timer = window.setTimeout(this.reconnect, 10_000);
+    socket.onclose = socket.onerror = this.reconnect;
+    socket.onopen = () => {
+      window.clearTimeout(this.timer);
+      this.lastActivity = Date.now();
+      if (this.openedAt) {
+        void this.check(true);
+      } else {
+        this.openedAt = this.lastActivity;
+        this.status('connected');
+        this.scheduleCheck();
       }
     };
-
-    ws.onmessage = (event) => {
-      if (this.ws !== ws || this.stopped) {
+    socket.onmessage = ({ data }) => {
+      let trade: AggregateTrade | null;
+      try { trade = normalize(JSON.parse(data), 'ws', this.symbol); }
+      catch { trade = null; }
+      if (!trade) return;
+      this.lastActivity = Date.now();
+      this.attempt = 0;
+      if (this.quiet && !this.request) {
+        this.quiet = false;
+        window.clearTimeout(this.timer);
+        this.scheduleCheck();
+      }
+      if (this.last && trade.id <= this.last.id) {
+        this.handlers?.onDuplicate?.(trade);
         return;
       }
-
-      this.lastMessageAt = Date.now();
-      this.scheduleInactivityCheck();
-
-      if (typeof event.data !== 'string') {
-        return;
-      }
-
-      let payload: BinanceTradeMessage;
-      try {
-        payload = JSON.parse(event.data) as BinanceTradeMessage;
-      } catch {
-        return;
-      }
-
-      const normalized = this.normalizeTrade(payload);
-      if (!normalized) {
-        return;
-      }
-
-      this.lastSeenTradeTimestamp = Math.max(this.lastSeenTradeTimestamp, normalized.timestamp);
-      this.lastSeenRawTradeId = Math.max(this.lastSeenRawTradeId ?? normalized.id, normalized.id);
-      this.handlers?.onTrade(normalized);
-    };
-
-    ws.onerror = () => {
-      if (this.stopped) {
-        return;
-      }
-      this.disconnectDetectedAt = Date.now();
-      this.emitStatus({ state: 'disconnected', message: 'websocket error', channel: 'ws' });
-    };
-
-    ws.onclose = (event) => {
-      if (this.ws === ws) {
-        this.ws = null;
-      }
-      if (this.stopped) {
-        return;
-      }
-
-      this.disconnectDetectedAt = Date.now();
-      this.clearInactivityTimer();
-      this.emitStatus({
-        state: 'disconnected',
-        code: event.code,
-        reason: event.reason || 'socket closed',
-        channel: 'ws'
-      });
-      this.scheduleReconnect('close');
-    };
-  }
-
-  private normalizeTrade(message: BinanceTradeMessage): NormalizedTrade | null {
-    const id = Number(message.t);
-    const price = Number(message.p);
-    const quantity = Number(message.q);
-    const timestamp = Number(message.T ?? message.E ?? Date.now());
-    const isBuyerMaker = message.m;
-
-    if (!Number.isFinite(id) || !Number.isInteger(id) || id < 0) {
-      return null;
-    }
-    if (!Number.isFinite(price) || !Number.isFinite(quantity) || !Number.isFinite(timestamp)) {
-      return null;
-    }
-    if (typeof isBuyerMaker !== 'boolean') {
-      return null;
-    }
-    if (price <= 0 || quantity <= 0) {
-      return null;
-    }
-
-    const aggressorSide = isBuyerMaker ? 'sell' : 'buy';
-
-    return {
-      id,
-      idKind: 'trade',
-      timestamp,
-      price,
-      quantity,
-      isBuyerMaker,
-      aggressorSide,
-      side: aggressorSide,
-      source: 'binance',
-      transport: 'ws'
-    };
-  }
-
-  private normalizeAggTrade(message: BinanceAggTradeMessage): NormalizedTrade | null {
-    const id = Number(message.a);
-    const price = Number(message.p);
-    const quantity = Number(message.q);
-    const timestamp = Number(message.T ?? Date.now());
-    const isBuyerMaker = message.m;
-    const rawTradeIdStart = message.f;
-    const rawTradeIdEnd = message.l;
-
-    if (!Number.isFinite(id) || !Number.isInteger(id) || id < 0) {
-      return null;
-    }
-    if (!Number.isFinite(price) || !Number.isFinite(quantity) || !Number.isFinite(timestamp)) {
-      return null;
-    }
-    if (typeof isBuyerMaker !== 'boolean') {
-      return null;
-    }
-    if (price <= 0 || quantity <= 0) {
-      return null;
-    }
-
-    const aggressorSide = isBuyerMaker ? 'sell' : 'buy';
-
-    return {
-      id,
-      idKind: 'aggTrade',
-      timestamp,
-      price,
-      quantity,
-      isBuyerMaker,
-      aggressorSide,
-      side: aggressorSide,
-      source: 'binance',
-      transport: 'rest',
-      rawTradeIdStart:
-        Number.isFinite(Number(rawTradeIdStart)) && Number(rawTradeIdStart) >= 0
-          ? Number(rawTradeIdStart)
-          : undefined,
-      rawTradeIdEnd:
-        Number.isFinite(Number(rawTradeIdEnd)) && Number(rawTradeIdEnd) >= 0
-          ? Number(rawTradeIdEnd)
-          : undefined
-    };
-  }
-
-  private async runReconnectBackfill(reconnectOpenedAtMs: number) {
-    if (this.stopped || this.backfillInFlight) {
-      return;
-    }
-
-    const gapStart = Math.max(0, this.lastSeenTradeTimestamp + 1);
-    const gapEnd = Math.max(gapStart, reconnectOpenedAtMs - BACKFILL_OVERLAP_GUARD_MS);
-
-    if (gapEnd <= gapStart) {
-      return;
-    }
-
-    this.backfillInFlight = true;
-    const runToken = ++this.backfillRunToken;
-    let emittedThisRun = 0;
-    let fetchedThisRun = 0;
-    let usedFromId = this.lastSeenAggTradeId !== null;
-    let nextFromId = this.lastSeenAggTradeId !== null ? this.lastSeenAggTradeId + 1 : undefined;
-
-    this.emitStatus({
-      state: 'connected',
-      channel: 'rest',
-      backfillPhase: 'started',
-      backfillTradesDelta: 0,
-      backfillTradesTotal: this.backfillTradesTotal,
-      backfillUsedFromId: usedFromId,
-      message: `backfill start ${gapStart}-${gapEnd}`
-    });
-
-    try {
-      while (!this.stopped && runToken === this.backfillRunToken && fetchedThisRun < BACKFILL_MAX_TRADES) {
-        const request: BackfillRequest = {
-          limit: BACKFILL_LIMIT
-        };
-
-        if (typeof nextFromId === 'number') {
-          request.fromId = nextFromId;
-        } else {
-          request.startTime = gapStart;
-          request.endTime = gapEnd;
-        }
-
-        const page = await this.fetchAggTradesPage(request);
-        if (this.stopped || runToken !== this.backfillRunToken) {
+      if (this.request || (this.last && trade.id !== this.last.id + 1)) {
+        if (this.pending.size >= MAX_PENDING) {
+          this.pending.clear();
+          this.reconnect();
           return;
         }
-        if (page.length === 0) {
-          break;
-        }
-
-        fetchedThisRun += page.length;
-        let pageCrossedGapEnd = false;
-
-        for (const row of page) {
-          const normalized = this.normalizeAggTrade(row);
-          if (!normalized) {
-            continue;
-          }
-
-          this.lastSeenAggTradeId = Math.max(this.lastSeenAggTradeId ?? normalized.id, normalized.id);
-          nextFromId = normalized.id + 1;
-          usedFromId = true;
-
-          if (normalized.timestamp > gapEnd) {
-            pageCrossedGapEnd = true;
-            continue;
-          }
-
-          this.lastSeenTradeTimestamp = Math.max(this.lastSeenTradeTimestamp, normalized.timestamp);
-          this.handlers?.onTrade(normalized);
-          emittedThisRun += 1;
-        }
-
-        if (page.length < BACKFILL_LIMIT) {
-          break;
-        }
-        if (pageCrossedGapEnd) {
-          break;
-        }
-      }
-
-      this.backfillTradesTotal += emittedThisRun;
-      this.emitStatus({
-        state: 'connected',
-        channel: 'rest',
-        backfillPhase: 'completed',
-        backfillTradesDelta: emittedThisRun,
-        backfillTradesTotal: this.backfillTradesTotal,
-        backfillUsedFromId: usedFromId,
-        message:
-          fetchedThisRun >= BACKFILL_MAX_TRADES
-            ? `backfill capped at ${BACKFILL_MAX_TRADES} rows`
-            : `backfill complete (${emittedThisRun} trades)`
-      });
-    } catch (error) {
-      this.emitStatus({
-        state: 'connected',
-        channel: 'rest',
-        backfillPhase: 'failed',
-        backfillTradesDelta: 0,
-        backfillTradesTotal: this.backfillTradesTotal,
-        backfillUsedFromId: usedFromId,
-        message: error instanceof Error ? error.message : 'backfill failed'
-      });
-    } finally {
-      if (runToken === this.backfillRunToken) {
-        this.backfillInFlight = false;
-      }
-    }
-  }
-
-  private async fetchAggTradesPage(request: BackfillRequest) {
-    const url = new URL(BINANCE_AGG_TRADES_REST);
-    url.searchParams.set('symbol', this.symbol);
-    url.searchParams.set('limit', String(request.limit ?? BACKFILL_LIMIT));
-    if (typeof request.fromId === 'number') {
-      url.searchParams.set('fromId', String(request.fromId));
-    }
-    if (typeof request.startTime === 'number') {
-      url.searchParams.set('startTime', String(request.startTime));
-    }
-    if (typeof request.endTime === 'number') {
-      url.searchParams.set('endTime', String(request.endTime));
-    }
-
-    const response = await fetch(url.toString());
-    if (!response.ok) {
-      throw new Error(`backfill HTTP ${response.status}`);
-    }
-
-    const data = (await response.json()) as unknown;
-    if (!Array.isArray(data)) {
-      throw new Error('backfill response is not an array');
-    }
-
-    return data as BinanceAggTradeMessage[];
-  }
-
-  private scheduleReconnect(reason: string) {
-    if (this.stopped) {
-      return;
-    }
-
-    this.clearReconnectTimer();
-    this.reconnectAttempt += 1;
-
-    const baseDelay = Math.min(15000, 1000 * 2 ** Math.min(this.reconnectAttempt - 1, 4));
-    const jitter = Math.floor(Math.random() * 400);
-    const delayMs = baseDelay + jitter;
-
-    this.emitStatus({
-      state: 'reconnecting',
-      attempt: this.reconnectAttempt,
-      delayMs,
-      reason,
-      channel: 'ws'
-    });
-
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      this.connect();
-    }, delayMs);
-  }
-
-  private scheduleInactivityCheck() {
-    if (this.stopped || this.inactivityTimer !== null) {
-      return;
-    }
-
-    const delayMs = Math.max(0, 15000 - (Date.now() - this.lastMessageAt));
-    this.inactivityTimer = window.setTimeout(() => {
-      this.inactivityTimer = null;
-      if (this.stopped) {
+        this.pending.set(trade.id, trade);
+        if (!this.request) void this.check(true);
         return;
       }
+      this.deliver(trade);
+      this.status('connected');
+    };
+  }
 
-      const idleForMs = Date.now() - this.lastMessageAt;
-      if (idleForMs >= 15000) {
-        this.disconnectDetectedAt = Date.now();
-        this.emitStatus({
-          state: 'disconnected',
-          message: `inactivity timeout (${idleForMs}ms)`,
-          channel: 'ws'
-        });
-        try {
-          this.ws?.close();
-        } catch {
-          // Ignore and rely on reconnect timer.
+  private deliver(trade: AggregateTrade) {
+    if (this.last && trade.rawTradeIdStart <= this.last.rawTradeIdEnd) {
+      this.status('gap', 'Overlapping raw trades');
+      return;
+    }
+    if (this.last && (trade.id !== this.last.id + 1 || trade.rawTradeIdStart !== this.last.rawTradeIdEnd + 1)) {
+      this.status('gap', 'Missing trade IDs');
+    }
+    this.last = trade;
+    this.handlers?.onTrade(trade);
+  }
+
+  private onReturn = () => {
+    if (document.hidden || !this.handlers || this.request) return;
+    if (!this.ws) {
+      window.clearTimeout(this.timer);
+      this.connect();
+    } else if (this.ws.readyState === WebSocket.OPEN && Date.now() - this.lastActivity >= CHECK_SILENCE_MS) {
+      void this.check(false);
+    }
+  };
+
+  private scheduleCheck() {
+    // One timer per stream. Verify the idle period without closing a quiet pair.
+    const delay = this.quiet ? CHECK_SILENCE_MS : 6000;
+    this.timer = window.setTimeout(() => {
+      if (Date.now() - this.lastActivity < delay) this.scheduleCheck();
+      else void this.check(false);
+    }, delay);
+  }
+
+  private async check(recovering: boolean, retry = true) {
+    window.clearTimeout(this.timer);
+    const controller = new AbortController();
+    this.request = controller;
+    const deadline = window.setTimeout(() => controller.abort(), REQUEST_BUDGET_MS);
+    this.timer = deadline;
+    const since = Date.now();
+    if (recovering) this.status('recovering');
+    const rows = new Map<number, AggregateTrade>();
+    let cursor = this.last ? this.last.id + 1 : null;
+    let complete = false;
+    try {
+      for (let page = 0; page < MAX_PENDING / PAGE_SIZE; page++) {
+        const query = cursor == null ? 'startTime=' + this.openedAt : 'fromId=' + cursor;
+        const response = await fetch(
+          `https://api.binance.com/api/v3/aggTrades?symbol=${this.symbol}&${query}&limit=${PAGE_SIZE}`,
+          { signal: controller.signal, cache: 'no-store' }
+        );
+        if (!response.ok) throw new Error('Binance HTTP ' + response.status);
+        const data = await response.json();
+        if (controller.signal.aborted || !Array.isArray(data)) throw new Error('Recovery interrupted');
+        for (const row of data) {
+          const trade = normalize(row, 'rest', this.symbol);
+          if (!trade) throw new Error('Invalid trade');
+          if (this.last && trade.id <= this.last.id) continue;
+          rows.set(trade.id, trade);
+          cursor = Math.max(cursor ?? 0, trade.id + 1);
         }
-      } else {
-        this.scheduleInactivityCheck();
+        if (data.length < PAGE_SIZE) { complete = true; break; }
       }
-    }, delayMs);
-  }
-
-  private emitStatus(event: Omit<FeedStatusEvent, 'source' | 'timestamp'>) {
-    this.handlers?.onStatus?.({
-      ...event,
-      source: this.source,
-      timestamp: Date.now()
-    });
-  }
-
-  private clearReconnectTimer() {
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+    } catch {
+      // A contiguous socket tail can still prove coverage if REST is down.
+    } finally {
+      window.clearTimeout(deadline);
     }
-  }
-
-  private clearInactivityTimer() {
-    if (this.inactivityTimer !== null) {
-      window.clearTimeout(this.inactivityTimer);
-      this.inactivityTimer = null;
+    if (this.request !== controller) return;
+    this.request = undefined;
+    this.quiet = !rows.size && !this.pending.size;
+    const missedOnSocket = !recovering && !this.pending.size &&
+      [...rows.values()].some(trade => trade.timestamp < since - 2000);
+    for (const [id, trade] of this.pending) {
+      if (rows.has(id)) this.handlers?.onDuplicate?.(trade);
+      rows.set(id, trade);
     }
-  }
-
-  private clearTimers() {
-    this.clearReconnectTimer();
-    this.clearInactivityTimer();
+    const hasTail = this.pending.size > 0;
+    const ordered = [...rows.values()].sort((a, b) => a.id - b.id);
+    // REST replication can briefly trail the live stream. Retry a real hole once
+    // while continuing to buffer new frames. No unfinished window is released.
+    const previous = this.last?.id;
+    const hole = previous != null && ordered.some((trade, i) =>
+      trade.id !== (i ? ordered[i - 1].id : previous) + 1);
+    if (retry && hasTail && hole && rows.size < MAX_PENDING) {
+      this.pending = rows;
+      this.status('recovering');
+      this.request = controller;
+      this.timer = window.setTimeout(() => { void this.check(true, false); }, 1000);
+      return;
+    }
+    this.pending.clear();
+    if (!complete && !hasTail && rows.size < MAX_PENDING) {
+      this.status('recovering', 'Awaiting trade confirmation');
+      // Keep listening. A live trade can prove continuity on its own.
+      if (rows.size) this.reconnect();
+      else {
+        this.lastActivity = Date.now();
+        this.scheduleCheck();
+      }
+      return;
+    }
+    for (const trade of ordered) {
+      this.deliver(trade);
+    }
+    if (!complete && !hasTail) {
+      // Continue from the committed cursor on another connection within a new budget.
+      this.reconnect();
+      return;
+    }
+    if (complete) this.handlers?.onConfirmedThrough?.(since - 2000);
+    this.attempt = 0;
+    this.lastActivity = Date.now();
+    if (missedOnSocket) {
+      this.reconnect();
+      return;
+    }
+    this.status('connected');
+    this.scheduleCheck();
   }
 }

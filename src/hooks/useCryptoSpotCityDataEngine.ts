@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import type { CryptoCityPreset } from '../data/cryptoCity/presets';
 import { clearBlockEventStore, publishBlockEvent, publishFeedStatus } from '../data/trades/blockEventStore';
 import type { CryptoSpotCityDataEngine } from '../data/trades/CryptoSpotCityDataEngine';
@@ -6,7 +6,9 @@ import type { CryptoSpotCityDataEngine } from '../data/trades/CryptoSpotCityData
 export function useCryptoSpotCityDataEngine(options: { enabled: boolean; preset: CryptoCityPreset }) {
   const { enabled, preset } = options;
 
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
+    setFailed(false);
     if (!enabled) {
       clearBlockEventStore();
       return;
@@ -33,6 +35,10 @@ export function useCryptoSpotCityDataEngine(options: { enabled: boolean; preset:
       });
 
       engine.start();
+    }).catch(error => {
+      if (disposed) return;
+      console.error('City data failed to start', error);
+      setFailed(true);
     });
 
     return () => {
@@ -42,4 +48,5 @@ export function useCryptoSpotCityDataEngine(options: { enabled: boolean; preset:
       clearBlockEventStore();
     };
   }, [enabled, preset]);
+  return failed;
 }

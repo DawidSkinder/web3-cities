@@ -3,26 +3,6 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import { loadTypescript } from './load-typescript.mjs';
 
-const { RecentTradeDeduper } = loadTypescript('src/data/trades/RecentTradeDeduper.ts');
-test('dedupe preserves TTL, capacity, duplicate and reset semantics over a long burst', () => {
-  const capacity = 500, ttl = 1000;
-  const dedupe = new RecentTradeDeduper({ capacity, maxAgeMs: ttl });
-  const model = new Map();
-  for (let i = 0; i < 40_000; i++) {
-    const now = Math.floor(i / 3), key = `trade:${(i * 17) % 1300}`;
-    for (const [entry, seen] of model) if (now - seen > ttl) model.delete(entry); else break;
-    const expected = model.has(key);
-    if (!expected) model.set(key, now);
-    while (model.size > capacity) model.delete(model.keys().next().value);
-    assert.equal(dedupe.hasOrRemember(key, now), expected);
-    if (i % 113 === 0) assert.equal(dedupe.has('trade:17', now), model.has('trade:17'));
-  }
-  dedupe.reset();
-  assert.equal(dedupe.hasOrRemember('again', 0), false);
-  assert.equal(dedupe.has('again', ttl), true);
-  assert.equal(dedupe.has('again', ttl + 1), false);
-});
-
 const { SpatialIndex } = loadTypescript('src/scene/SpatialIndex.ts');
 test('spatial broad phase returns the same exact local neighbors in original insertion order', () => {
   const index = new SpatialIndex(16), points = [];
@@ -49,43 +29,6 @@ test('frame store notifies only its subscribers and releases them on unmount', (
   stop(); store.set({ x: 3 }); assert.equal(calls, 1);
 });
 
-test('one inactivity timer preserves the exact deadline after a stream of trades', () => {
-  let now = 1000, serial = 0, scheduled = 0, closed = 0;
-  const timers = new Map();
-  const window = {
-    setTimeout(fn, delay) { const id = ++serial; timers.set(id, { fn, at: now + delay }); scheduled++; return id; },
-    clearTimeout(id) { timers.delete(id); }
-  };
-  class MockDate extends Date { static now() { return now; } }
-  class Socket {
-    static latest;
-    constructor() { Socket.latest = this; }
-    close() { closed++; this.onclose?.({ code: 1000, reason: '' }); }
-  }
-  function runTo(target) {
-    while (true) {
-      const next = [...timers].filter(([, t]) => t.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
-      if (!next) break;
-      now = next[1].at; timers.delete(next[0]); next[1].fn();
-    }
-    now = target;
-  }
-  const { BinanceTradeFeed } = loadTypescript('src/data/trades/BinanceTradeFeed.ts', { window, Date: MockDate, WebSocket: Socket });
-  const feed = new BinanceTradeFeed({ symbol: 'BTCUSDT' });
-  let trades = 0;
-  feed.start({ onTrade() { trades++; }, onStatus() {} });
-  const socket = Socket.latest; socket.onopen();
-  for (let i = 0; i < 1000; i++) {
-    now = 1000 + i * 10;
-    socket.onmessage({ data: JSON.stringify({ e: 'trade', s: 'BTCUSDT', t: i, p: '60000', q: '0.1', T: now, m: false }) });
-  }
-  assert.equal(trades, 1000); assert.equal(scheduled, 1);
-  const deadline = now + 15000;
-  runTo(deadline - 1); assert.equal(closed, 0);
-  runTo(deadline); assert.equal(closed, 1);
-  feed.stop(); assert.equal(timers.size, 0);
-});
-
 const { solveTopCoinsLayout } = loadTypescript('src/scene/topCoinsLayout.ts');
 for (const fixture of JSON.parse(fs.readFileSync('tests/fixtures/market-layout.json', 'utf8'))) {
   test(`worker solver preserves original layout: ${fixture.name}`, () => {
@@ -101,3 +44,25 @@ for (const fixture of JSON.parse(fs.readFileSync('tests/fixtures/market-layout.j
     }
   });
 }
+
+const { commitTower, MAX_CRYPTO_TOWERS, nextBirth } = loadTypescript('src/scene/cryptoLots.ts');
+test('a day of busy blocks retains a fixed city, original roads, the whole total and the oldest record', () => {
+  const state = { towers: [], total: 0, largest: null };
+  let last = 0;
+  for (let sequence = 1; sequence <= 28800; sequence++) {
+    const tower = { sequence, x: sequence, z: -sequence, footprintX: sequence, districtId: sequence,
+      usdNotional: sequence === 1 ? 1000 : 0.25 };
+    commitTower(state, tower);
+    const lot = (sequence - 1) % MAX_CRYPTO_TOWERS + 1;
+    assert.equal(tower.lotSequence ?? tower.sequence, lot);
+    assert.equal(tower.x, lot);
+    assert.equal(tower.footprintX, lot);
+    assert.equal(tower.districtId, lot);
+    last = nextBirth(last, 100000, 3000);
+    assert.ok(last <= 103000);
+  }
+  assert.equal(state.towers.length, MAX_CRYPTO_TOWERS);
+  assert.equal(state.towers.at(-1).sequence, 28800);
+  assert.equal(state.total, 1000 + 28799 * 0.25);
+  assert.equal(state.largest.sequence, 1);
+});

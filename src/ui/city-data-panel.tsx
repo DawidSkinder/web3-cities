@@ -94,7 +94,7 @@ export const CityDataPanel = memo(function CityDataPanel({ panel, hoveredId }: {
                 <span style={{ flexGrow: market.positive }} />
                 <span style={{ flexGrow: market.negative }} />
               </div>
-            </> : <strong>Loading…</strong>}
+            </> : <strong>{panel.kind === 'market' && panel.unavailable ? 'Unavailable' : 'Loading…'}</strong>}
           </div>
         )}
         <Skyline values={panel.skyline} highlight={hoveredId == null ? -1 : panel.skylineIds.indexOf(hoveredId)} />

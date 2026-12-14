@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
 export function loadTypescript(filename, globals = {}) {
@@ -11,7 +12,7 @@ export function loadTypescript(filename, globals = {}) {
     if (cache.has(file)) return cache.get(file).exports;
     const source = fs.readFileSync(file, 'utf8');
     // The test VM runs CommonJS without Vite's import.meta.env replacement.
-    const { outputText } = ts.transpileModule(source.replaceAll('import.meta.env', 'importMetaEnv'), {
+    const { outputText } = ts.transpileModule(source.replaceAll('import.meta.env', 'importMetaEnv').replaceAll('import.meta.url', JSON.stringify(pathToFileURL(file).href)), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
     });
     const module = { exports: {} };

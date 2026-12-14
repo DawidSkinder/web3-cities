@@ -1,11 +1,13 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { publishTopCoinsSnapshot } from '../data/topCoins/topCoinsStore';
 import type { TopCoinsDataEngine } from '../data/topCoins/TopCoinsDataEngine';
 
 export function useTopCoinsSkylineEngine(options: { enabled: boolean }) {
   const { enabled } = options;
 
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
+    setFailed(false);
     if (!enabled) {
       return;
     }
@@ -26,6 +28,10 @@ export function useTopCoinsSkylineEngine(options: { enabled: boolean }) {
       });
 
       engine.start();
+    }).catch(error => {
+      if (disposed) return;
+      console.error('City data failed to start', error);
+      setFailed(true);
     });
 
     return () => {
@@ -34,4 +40,5 @@ export function useTopCoinsSkylineEngine(options: { enabled: boolean }) {
       engine?.stop();
     };
   }, [enabled]);
+  return failed;
 }
