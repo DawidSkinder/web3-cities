@@ -1,6 +1,6 @@
 # DS - Web3 Cities startup
 
-Run commands in the repository root with Node.js and npm installed. The deployment workflow uses Node 20. The visual checks also passed locally on Node 24.
+Run commands in the repository root with Node.js 24 and npm installed. The Pages workflow uses Node 24 for the same layout and number formatting checks as local development.
 
 ## Local preview
 
