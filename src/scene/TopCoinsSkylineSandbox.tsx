@@ -55,7 +55,7 @@ import type { TopCoinsSnapshot } from '../data/topCoins/types';
 import { useBlockEventStore } from '../data/trades/blockEventStore';
 import type { BlockEvent } from '../data/trades/types';
 import type { CityMode } from '../lib/cityMode';
-import { deriveMarketCityMetrics } from '../ui/cityMetrics';
+import { useMarketMetrics } from '../hooks/useMarketMetrics';
 import { Web3CitiesUi } from '../ui/Web3CitiesUi';
 import { pickCinematicFlyoverTargets, type CinematicFlyoverTarget } from './cinematicFlyover';
 import { CityCamera, type CameraDebugSnapshot, type CameraFocusTarget } from './city-camera';
@@ -3063,6 +3063,7 @@ function useTopCoinsSkyline(
 ) {
   const renderedRecordsRef = useRef(new Map<string, TowerDatum>());
   const structureKeyRef = useRef('');
+  const [layoutFailed, setLayoutFailed] = useState(false);
   const layoutWorker = useMemo(() => new TopCoinsLayoutWorker(), []);
   useEffect(() => () => layoutWorker.stop(), [layoutWorker]);
   const statesRef = useRef<Map<string, TopCoinSymbolState>>(new Map());
@@ -3263,7 +3264,7 @@ function useTopCoinsSkyline(
       const live = liveSnapshotRef.current ?? snapshot;
       const selected = activeSnapshot ?? live;
 
-      if (!selected) {
+      if (!selected?.items.length) {
         if (states.size > 0) {
           states.clear();
           tracesRef.current = [];
@@ -3916,7 +3917,11 @@ function useTopCoinsSkyline(
 
       setVersion((v) => v + 1);
     };
-    void apply().catch((error) => { if (!cancelled) throw error; });
+    void apply().catch(error => {
+      if (cancelled) return;
+      console.error('Market layout failed', error);
+      setLayoutFailed(true);
+    });
     return () => { cancelled = true; };
 
   }, [
@@ -4237,6 +4242,7 @@ function useTopCoinsSkyline(
     return tower?.height ?? 0;
   }, [tallestTowerSequence, towers]);
 
+  if (layoutFailed) throw new Error('Market layout unavailable');
   return {
     version,
     towers,
@@ -4646,7 +4652,7 @@ function getTopCoinTickerTexture(ticker: string, options: TopCoinsDiscTextureOpt
   );
   ctx.lineWidth = Math.max(3, canvas.width * 0.02);
   ctx.strokeStyle = 'rgba(7,9,12,0.86)';
-  ctx.font = `600 ${fontSize}px Syne, sans-serif`;
+  ctx.font = `600 ${fontSize}px Syne, system-ui, sans-serif`;
   ctx.shadowColor = 'rgba(247,147,26,0.25)';
   ctx.shadowBlur = Math.max(4, canvas.width * 0.016);
   ctx.strokeText(label, center, center, canvas.width * 0.88);
@@ -7778,7 +7784,7 @@ export function TopCoinsSkylineSandbox({
   const [cinematicFlyoverActive, setCinematicFlyoverActive] = useState(false);
   const [cancelCinematicFlyoverSignal, setCancelCinematicFlyoverSignal] = useState(0);
   const topFx = topData.topFx;
-  const metricPanel = useMemo(() => deriveMarketCityMetrics(topSnapshot), [topSnapshot]);
+  const metricPanel = useMarketMetrics(topSnapshot);
   const cinematicFlyoverEnabled =
     topLayer2Ready &&
     topGroundIntroBootAlpha >= 0.995 &&

@@ -142,6 +142,7 @@ export function Web3CitiesUi({
   hoveredId,
   onCinematicFlyover,
   onExitCinematicFlyover,
+  sceneUnavailable = false,
   cinematicFlyoverEnabled = true,
   cinematicFlyoverActive = false,
   onResetCamera,
@@ -154,6 +155,7 @@ export function Web3CitiesUi({
   hoveredId?: number | string;
   onCinematicFlyover?: () => void;
   onExitCinematicFlyover?: () => void;
+  sceneUnavailable?: boolean;
   cinematicFlyoverEnabled?: boolean;
   cinematicFlyoverActive?: boolean;
   onResetCamera?: () => void;
@@ -300,6 +302,12 @@ export function Web3CitiesUi({
                   Web3 Cities transforms crypto data into interactive worlds - showing how brand, product thinking, and
                   UX can make complex systems feel legible, alive, and worth exploring.
                 </p>
+                {metricPanel.kind === 'crypto' && (
+                  <p className="web3-ui__body">
+                    City value adds up buys and sells in tower blocks, excluding parks.
+                    Buy flow counts buyer-initiated trades in the last minute, including park intervals.
+                  </p>
+                )}
                 <p className="web3-ui__body web3-ui__credit">
                   Web3 Cities was built by{' '}
                   <a
@@ -340,10 +348,10 @@ export function Web3CitiesUi({
         ) : null}
         <div className="web3-ui__panel web3-ui__panel--mode">
           <h2 className="web3-ui__section-title" aria-live="polite">{world}</h2>
-          <p className="web3-ui__body web3-ui__body--compact">{market ? marketDescription : cryptoDescription}</p>
+          {!sceneUnavailable && <p className="web3-ui__body web3-ui__body--compact">{market ? marketDescription : cryptoDescription}</p>}
 
           {isMobile && <p className="web3-ui__source">{metricPanel.microcopy}</p>}
-          <div ref={controlsRef} className="web3-ui__controls" aria-label="Controls help">
+          {!sceneUnavailable && <div ref={controlsRef} className="web3-ui__controls" aria-label="Controls help">
             {isMobile ? (
               <>
                 <button
@@ -426,7 +434,7 @@ export function Web3CitiesUi({
                 </div>
               </>
             )}
-          </div>
+          </div>}
         </div>
       </section>
 

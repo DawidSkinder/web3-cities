@@ -1,3 +1,4 @@
+import { commitTower, MAX_CRYPTO_TOWERS, nextBirth } from './cryptoLots';
 import { streetSurfaces } from './streets';
 import { buildCanopy, buildGroveFloor } from './terrain';
 import { facadeStyle, projectedDetail, setTowerRoof } from './towerFacade';
@@ -63,6 +64,7 @@ import { RUNTIME_QUALITY_CONFIG } from './runtimeQuality';
 type TowerArchetypeId = 0 | 1 | 2 | 3 | 4 | 5;
 
 type TowerDatum = {
+  lotSequence?: number;
   sequence: number;
   x: number;
   z: number;
@@ -250,7 +252,8 @@ type HeightDebugSnapshot = {
 
 type AccumState = {
   towerIndex: SpatialIndex<TowerDatum>;
-  processedSequences: Set<number>;
+  total: number;
+  largest: TowerDatum | null;
   towers: TowerDatum[];
   traces: TraceDatum[];
   arterialTraces: TraceDatum[];
@@ -938,7 +941,8 @@ function createEmptyAccum(preset: CryptoCityPreset): AccumState {
   })) as RecordCeremonyDatum[];
   return {
     towerIndex: new SpatialIndex<TowerDatum>(),
-    processedSequences: new Set<number>(),
+    total: 0,
+    largest: null,
     towers: [],
     traces: [],
     arterialTraces: [],
@@ -1746,7 +1750,7 @@ function appendTracesForNewTower(state: AccumState, tower: TowerDatum, preset: C
 }
 
 function mapEventToTower(event: BlockEvent, state: AccumState, preset: CryptoCityPreset): TowerDatum {
-  const idx = Math.max(0, Math.floor(event.sequence) - 1);
+  const idx = state.towers.length + state.parks.length;
   const angle = idx * GOLDEN_ANGLE;
   const radius = Math.sqrt(idx) * SPIRAL_STEP * BTC_BUILDING_SPACING_MULT;
   let x = Math.cos(angle) * radius;
@@ -1760,8 +1764,8 @@ function mapEventToTower(event: BlockEvent, state: AccumState, preset: CryptoCit
   const averagePrice = Math.max(0, clampFinite(event.metrics.averagePrice, event.metrics.closePrice ?? 0, 0, 10_000_000));
   const tradeCount = Math.max(0, Math.round(clampFinite(event.metrics.tradeCount, 0, 0, 10_000_000)));
   const usdDerived = deriveUsdNotional(event, totalVolume, averagePrice);
-  const usdNotional = Math.max(1, clampFinite(usdDerived.usdNotional, 1, 1, 10_000_000_000_000));
-  const logUsd = Math.log10(usdNotional);
+  const usdNotional = Math.max(0, usdDerived.usdNotional);
+  const logUsd = Math.log10(Math.max(1, usdNotional));
 
   const ema = state.ema;
   if (!ema.initialized) {
@@ -1948,7 +1952,7 @@ function mapEventToTower(event: BlockEvent, state: AccumState, preset: CryptoCit
   }
 
   // Cheap deterministic local push-out to reduce overlap as footprints get wider.
-  if (state.towers.length > 0) {
+  if (state.towers.length > 0 && state.towers.length < MAX_CRYPTO_TOWERS) {
     const thisMaxBaseRaw = Math.max(shape.baseW, shape.baseD, shape.footprintX, shape.footprintZ);
     const baseJumboT = MathUtils.clamp((thisMaxBaseRaw - JUMBO_BASE_THRESHOLD) / 2.2, 0, 1);
     const tallJumboT = remapClamped(height, 30, 72);
@@ -2188,7 +2192,7 @@ function mapEventToTower(event: BlockEvent, state: AccumState, preset: CryptoCit
   };
 }
 
-function useAppendOnlyTowers(events: BlockEvent[], preset: CryptoCityPreset) {
+function useCityTowers(events: BlockEvent[], preset: CryptoCityPreset) {
   const accumRef = useRef<AccumState>(createEmptyAccum(preset));
   const [version, setVersion] = useState(0);
 
@@ -2203,33 +2207,23 @@ function useAppendOnlyTowers(events: BlockEvent[], preset: CryptoCityPreset) {
       return;
     }
 
-    const ordered = [...events].sort((a, b) => a.sequence - b.sequence);
     let appended = false;
-
-    if (state.lastSequence > 0 && ordered[ordered.length - 1]?.sequence < state.lastSequence && ordered.length < 8) {
-      accumRef.current = createEmptyAccum(preset);
-    }
-
     const target = accumRef.current;
-    for (const event of ordered) {
-      if (target.processedSequences.has(event.sequence)) continue;
-      if (!event.hasTrades) {
-        target.processedSequences.add(event.sequence);
-        target.lastSequence = Math.max(target.lastSequence, event.sequence);
-        continue;
-      }
+    for (const event of events) {
+      if (event.sequence <= target.lastSequence) continue;
+      target.lastSequence = event.sequence;
+      if (!event.hasTrades) continue;
       const tower = mapEventToTower(event, target, preset);
-      const processedCount = target.processedSequences.size + 1;
+      const full = target.towers.length >= MAX_CRYPTO_TOWERS;
+      const processedCount = event.sequence;
       const parkEligible =
-        ENABLE_PARKS_V2 &&
+        ENABLE_PARKS_V2 && !full &&
         target.parks.length < MAX_PARKS_VISIBLE &&
         processedCount >= Math.max(8, target.nextParkAtCount) &&
         !tower.isHero &&
         tower.height < target.tallestTowerHeight * 0.92;
       if (parkEligible) {
         const placedPark = appendParkAtTowerSlot(target, tower, tower.sequence, preset);
-        target.processedSequences.add(event.sequence);
-        target.lastSequence = Math.max(target.lastSequence, event.sequence);
         target.bounds.radius = Math.max(target.bounds.radius, Math.hypot(tower.x, tower.z) + 8);
         target.nextParkAtCount = processedCount + nextParkInterval(event.sequence);
         if (placedPark) {
@@ -2237,23 +2231,24 @@ function useAppendOnlyTowers(events: BlockEvent[], preset: CryptoCityPreset) {
           continue;
         }
       }
-      ensureDistrictForNextTower(target, tower, preset);
-      const nowWallMs = Date.now();
-      const pacedBirthAt =
-        target.lastTowerBirthAt <= 0
-          ? Math.max(nowWallMs, tower.emittedAt)
-          : Math.max(target.lastTowerBirthAt + BTC_TOWER_BIRTH_PACE_MS, nowWallMs);
-      target.lastTowerBirthAt = pacedBirthAt;
-      tower.emittedAt = pacedBirthAt;
-      target.towers.push(tower);
-      target.towerIndex.add(tower, tower.x, tower.z);
-      appendTracesForNewTower(target, tower, preset);
+      if (!full) ensureDistrictForNextTower(target, tower, preset);
+      tower.emittedAt = nextBirth(target.lastTowerBirthAt, Date.now(), BTC_TOWER_BIRTH_PACE_MS);
+      target.lastTowerBirthAt = tower.emittedAt;
+      commitTower(target, tower);
+      if (!full) {
+        target.towerIndex.add(tower, tower.x, tower.z);
+        appendTracesForNewTower(target, tower, preset);
+        if (target.towers.length === MAX_CRYPTO_TOWERS) target.towerIndex.clear();
+      } else if (!target.towers.some(t => t.sequence === target.tallestTowerSequence)) {
+        const tallest = target.towers.reduce((a, b) => a.height > b.height ? a : b);
+        target.tallestTowerSequence = tallest.sequence;
+        target.tallestTowerHeight = tallest.height;
+        target.bounds.maxY = tallest.height + 2.5;
+      }
       if (ENABLE_SHOCKWAVES) {
         const dir = MathUtils.clamp(clampFinite(event.metrics.imbalance, 0), -1, 1);
         pushShockwave(target, tower, dir >= 0 ? preset.theme.shockwavePositive : preset.theme.shockwaveNegative);
       }
-      target.processedSequences.add(event.sequence);
-      target.lastSequence = Math.max(target.lastSequence, event.sequence);
       target.bounds.radius = Math.max(target.bounds.radius, Math.hypot(tower.x, tower.z) + 8);
       target.bounds.maxY = Math.max(target.bounds.maxY, tower.height + 2.5);
       let recordChanged = false;
@@ -2267,7 +2262,7 @@ function useAppendOnlyTowers(events: BlockEvent[], preset: CryptoCityPreset) {
         recordChanged = true;
       }
       if (recordChanged) pushRecordCeremony(target, tower);
-      appendArteriesForNewTower(target, tower, preset);
+      if (!full) appendArteriesForNewTower(target, tower, preset);
       appended = true;
     }
 
@@ -2279,6 +2274,8 @@ function useAppendOnlyTowers(events: BlockEvent[], preset: CryptoCityPreset) {
   return {
     version,
     towers: accumRef.current.towers,
+    total: accumRef.current.total,
+    largest: accumRef.current.largest,
     traces: accumRef.current.traces,
     arterialTraces: accumRef.current.arterialTraces,
     trafficParticles: accumRef.current.trafficParticles,
@@ -7461,7 +7458,7 @@ export function BtcSpotBuysSandbox({
   onModeChange?: (nextMode: CityMode) => void;
 }) {
   const { events, feed } = useBlockEventStore();
-  const btcData = useAppendOnlyTowers(events, preset);
+  const btcData = useCityTowers(events, preset);
   const active = btcData;
   const {
     towers,
@@ -7492,7 +7489,11 @@ export function BtcSpotBuysSandbox({
   const [cancelCinematicFlyoverSignal, setCancelCinematicFlyoverSignal] = useState(0);
   const btcGroundIntroBootAlpha = useBtcGroundIntroBootAlpha();
   const topFx = undefined;
-  const metricPanel = useMemo(() => deriveBtcCityMetrics({ towers, events, preset, feed }), [active.version, events, feed, preset, towers]);
+  const metricPanel = useMemo(() => {
+    const recent = towers.slice(-9);
+    if (active.largest && !recent.includes(active.largest)) recent.unshift(active.largest);
+    return deriveBtcCityMetrics({ towers: recent, sessionTotal: active.total, events, preset, feed });
+  }, [active.version, active.largest, active.total, events, feed, preset, towers]);
   const cinematicFlyoverEnabled = btcGroundIntroBootAlpha >= 0.995 && towers.length >= 10;
 
   useEffect(() => {
@@ -7529,8 +7530,7 @@ export function BtcSpotBuysSandbox({
   );
   const districtMembers = useMemo(() => {
     if (!hoveredTower) return [];
-    const start = hoveredTower.districtId * DISTRICT_SIZE;
-    return towers.slice(start, start + DISTRICT_SIZE);
+    return towers.filter(tower => tower.districtId === hoveredTower.districtId);
   }, [hoveredTower, towers, active.version]);
 
   const handleResetCamera = () => {

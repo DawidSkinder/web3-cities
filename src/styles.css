@@ -775,3 +775,19 @@ canvas {
   .web3-ui__brand-info-content { max-height: calc(100dvh - 124px); }
   .web3-ui__corner--top-left.is-open { z-index: 26; }
 }
+
+.city-recovery {
+  position: fixed;
+  z-index: 15;
+  top: 36%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(320px, calc(100vw - 32px));
+  padding: 20px;
+  text-align: center;
+}
+
+.city-recovery p {
+  margin: 0 0 16px;
+  line-height: 1.5;
+}

@@ -1,7 +1,6 @@
 import type { CryptoCityPreset } from '../cryptoCity/presets';
 import { BinanceTradeFeed } from './BinanceTradeFeed';
 import { MockTradeFeed } from './MockTradeFeed';
-import { RecentTradeDeduper } from './RecentTradeDeduper';
 import { TradeWindowAggregator } from './TradeWindowAggregator';
 import type {
   BlockEvent,
@@ -42,13 +41,7 @@ export function resolveTradeFeedMode(): TradeFeedMode {
     typeof window !== 'undefined'
       ? new URLSearchParams(window.location.search).get('feed')
       : null;
-  const envMode = import.meta.env.VITE_TRADE_FEED_MODE;
-  const rawMode = (urlMode ?? envMode ?? 'auto').toLowerCase();
-
-  if (rawMode === 'live' || rawMode === 'mock' || rawMode === 'auto') {
-    return rawMode;
-  }
-  return 'auto';
+  return urlMode === 'mock' ? 'mock' : 'live';
 }
 
 export class CryptoSpotCityDataEngine {
@@ -60,18 +53,12 @@ export class CryptoSpotCityDataEngine {
   private readonly logWindows: boolean;
   private readonly listeners = new Set<BlockEventListener>();
   private readonly aggregator: TradeWindowAggregator;
-  private readonly deduper = new RecentTradeDeduper({
-    capacity: 50_000,
-    maxAgeMs: 120_000
-  });
-
   private activeFeed: TradeFeed | null = null;
   private activeSource: TradeSource = 'binance';
   private started = false;
   private liveTradeSeen = false;
-  private fallbackToMockTimer: number | null = null;
-  private firstLiveTradeDeadlineMs = 12000;
-  private mockFallbackActivated = false;
+  private coverageStart = 0;
+  private incomplete = false;
 
   private dedupDroppedTotal = 0;
   private backfillTradesIngestedTotal = 0;
@@ -108,7 +95,8 @@ export class CryptoSpotCityDataEngine {
 
     this.started = true;
     this.liveTradeSeen = false;
-    this.mockFallbackActivated = false;
+    this.coverageStart = 0;
+    this.incomplete = false;
     this.resetIntegrityAndSessionStats();
     this.aggregator.start();
 
@@ -118,15 +106,10 @@ export class CryptoSpotCityDataEngine {
     }
 
     this.startFeed(new BinanceTradeFeed({ symbol: this.preset.binanceSymbol }));
-
-    if (this.feedMode === 'auto') {
-      this.armInitialMockFallbackTimer();
-    }
   }
 
   stop() {
     this.started = false;
-    this.clearFallbackTimer();
     this.activeFeed?.stop();
     this.activeFeed = null;
     this.aggregator.stop();
@@ -140,7 +123,6 @@ export class CryptoSpotCityDataEngine {
   }
 
   private resetIntegrityAndSessionStats() {
-    this.deduper.reset();
     this.dedupDroppedTotal = 0;
     this.backfillTradesIngestedTotal = 0;
     this.lastBackfillActivityAt = 0;
@@ -157,6 +139,11 @@ export class CryptoSpotCityDataEngine {
 
     feed.start({
       onTrade: (trade) => this.handleTrade(trade),
+      onConfirmedThrough: (time) => this.aggregator.confirmThrough(time),
+      onDuplicate: (trade) => {
+        this.dedupDroppedTotal++;
+        this.aggregator.recordDedupDrop(trade);
+      },
       onStatus: (event) => this.handleFeedStatus(event)
     });
   }
@@ -164,128 +151,33 @@ export class CryptoSpotCityDataEngine {
   private handleTrade(trade: NormalizedTrade) {
     if (trade.source === 'binance' && trade.transport === 'ws' && !this.liveTradeSeen) {
       this.liveTradeSeen = true;
-      this.clearFallbackTimer();
       console.info(`[${this.preset.title}] live trade stream active (Binance ${this.preset.binanceSymbol}).`);
     }
 
     if (trade.transport === 'rest') {
       this.lastBackfillActivityAt = Date.now();
+      this.backfillTradesIngestedTotal++;
     }
 
-    if (this.shouldDropDuplicateTrade(trade)) {
-      this.dedupDroppedTotal += 1;
-      this.aggregator.recordDedupDrop(trade);
-      return;
+    if (!this.aggregator.ingest(trade)) {
+      this.handleFeedStatus({ source: trade.source, state: 'gap', timestamp: Date.now(), reason: 'Late trade' });
+      this.handleFeedStatus({ source: trade.source, state: 'connected', timestamp: Date.now() });
     }
-
-    if (trade.transport === 'rest') {
-      this.backfillTradesIngestedTotal += 1;
-    }
-
-    this.activeSource = trade.source;
-    this.aggregator.ingest(trade);
-  }
-
-  private shouldDropDuplicateTrade(trade: NormalizedTrade) {
-    if (trade.source !== 'binance') {
-      return false;
-    }
-
-    const nowMs = Date.now();
-    const idKey = `binance:${trade.idKind}:${trade.id}`;
-    if (this.deduper.hasOrRemember(idKey, nowMs)) {
-      return true;
-    }
-
-    if (
-      trade.idKind === 'aggTrade' &&
-      typeof trade.rawTradeIdStart === 'number' &&
-      typeof trade.rawTradeIdEnd === 'number' &&
-      trade.rawTradeIdEnd >= trade.rawTradeIdStart
-    ) {
-      let fullyCoveredByRecentRawTrades = true;
-      for (let rawId = trade.rawTradeIdStart; rawId <= trade.rawTradeIdEnd; rawId += 1) {
-        if (!this.deduper.has(`binance:trade:${rawId}`, nowMs)) {
-          fullyCoveredByRecentRawTrades = false;
-          break;
-        }
-      }
-
-      if (fullyCoveredByRecentRawTrades) {
-        return true;
-      }
-    }
-
-    return false;
   }
 
   private handleFeedStatus(event: FeedStatusEvent) {
-    if (event.state === 'stopped') {
-      return;
+    if (event.state === 'stopped') return;
+    if (event.state === 'gap') {
+      this.aggregator.breakContinuity();
+      this.coverageStart = event.timestamp;
+      this.incomplete = true;
     }
-
-    if (event.channel === 'rest' || event.backfillPhase) {
-      this.lastBackfillActivityAt = Date.now();
-    } else {
-      this.onFeedStatus?.(event);
+    if (event.state === 'connected') {
+      this.coverageStart ||= event.timestamp;
+      event = { ...event, timestamp: this.coverageStart };
     }
-
-    const details = [
-      `symbol=${this.preset.binanceSymbol}`,
-      `source=${event.source}`,
-      `state=${event.state}`,
-      event.channel ? `channel=${event.channel}` : '',
-      event.attempt !== undefined ? `attempt=${event.attempt}` : '',
-      event.delayMs !== undefined ? `delay=${event.delayMs}ms` : '',
-      event.code !== undefined ? `code=${event.code}` : '',
-      event.backfillPhase ? `backfill=${event.backfillPhase}` : '',
-      event.backfillTradesDelta !== undefined ? `bfDelta=${event.backfillTradesDelta}` : '',
-      event.backfillTradesTotal !== undefined ? `bfTotal=${event.backfillTradesTotal}` : '',
-      event.reason ? `reason=${event.reason}` : '',
-      event.message ? `msg=${event.message}` : ''
-    ]
-      .filter(Boolean)
-      .join(' ');
-
-    console.info(`[${this.preset.title}][feed] ${details}`);
-
-    if (
-      this.feedMode === 'auto' &&
-      !this.liveTradeSeen &&
-      !this.mockFallbackActivated &&
-      event.source === 'binance' &&
-      event.state === 'reconnecting' &&
-      (event.attempt ?? 0) >= 4
-    ) {
-      this.activateMockFallback('live feed reconnect threshold reached');
-    }
-  }
-
-  private armInitialMockFallbackTimer() {
-    this.clearFallbackTimer();
-    this.fallbackToMockTimer = window.setTimeout(() => {
-      this.fallbackToMockTimer = null;
-      if (!this.liveTradeSeen && !this.mockFallbackActivated && this.started) {
-        this.activateMockFallback('no live trades received during startup window');
-      }
-    }, this.firstLiveTradeDeadlineMs);
-  }
-
-  private clearFallbackTimer() {
-    if (this.fallbackToMockTimer !== null) {
-      window.clearTimeout(this.fallbackToMockTimer);
-      this.fallbackToMockTimer = null;
-    }
-  }
-
-  private activateMockFallback(reason: string) {
-    if (this.mockFallbackActivated || !this.started) {
-      return;
-    }
-
-    this.mockFallbackActivated = true;
-    console.warn(`[${this.preset.title}] switching to mock trade feed (${reason}).`);
-    this.startFeed(new MockTradeFeed(this.preset.mock));
+    this.onFeedStatus?.({ ...event, incomplete: this.incomplete });
+    console.info(`[${this.preset.title}][feed] source=${event.source} state=${event.state} ${event.reason ?? ''}`);
   }
 
   private handleBlockEvent(event: BlockEvent) {

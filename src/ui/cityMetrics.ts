@@ -1,5 +1,5 @@
 import type { CryptoCityPreset } from '../data/cryptoCity/presets';
-import type { TopCoinsSnapshot } from '../data/topCoins/types';
+import { MARKET_DELAY_MS, type TopCoinsSnapshot } from '../data/topCoins/types';
 import type { BlockEvent, FeedStatusEvent } from '../data/trades/types';
 
 type MarketLeader = { symbol: string; value: string };
@@ -22,6 +22,7 @@ export type UiMetricPanel = {
   change: string;
 } | {
   kind: 'market';
+  unavailable?: boolean;
   market: {
     positive: number;
     negative: number;
@@ -66,19 +67,21 @@ function formatCryptoBaseAmount(value: number, ticker: string) {
 
 export function deriveCryptoCityMetrics({
   towers,
+  sessionTotal,
   events,
   preset,
   feed,
   nowMs = Date.now()
 }: {
   towers: CryptoTowerLike[];
+  sessionTotal?: number;
   events: BlockEvent[];
   preset: CryptoCityPreset;
   feed?: FeedStatusEvent | null;
   nowMs?: number;
 }): UiMetricPanel {
-  const cityValue = towers.reduce((sum, tower) => sum + Math.max(0, tower.usdNotional || 0), 0);
-  const largestBuyTower =
+  const cityValue = sessionTotal ?? towers.reduce((sum, tower) => sum + Math.max(0, tower.usdNotional || 0), 0);
+  const largestTower =
     towers.reduce<CryptoTowerLike | null>((largest, tower) => {
       if (!largest) return tower;
       return tower.usdNotional > largest.usdNotional ? tower : largest;
@@ -114,20 +117,27 @@ export function deriveCryptoCityMetrics({
   const delta = currentFlow - previousFlow;
   const comparable = connected && feed.timestamp <= previousWindowStart && expectedStart === end;
   const newActivity = previousFlow === 0 && currentFlow > 0;
-  const flat = Math.abs(delta) <= Math.max(25_000, previousFlow * 0.03);
+  const flat = Math.abs(delta) <= previousFlow * 0.03;
   const percent = previousFlow > 0 ? Math.abs(delta) / previousFlow * 100 : 0;
   const trend = !comparable ? 'Gathering data' : newActivity ? 'New activity'
     : flat ? 'Flat' : delta > 0 ? 'Up' : 'Down';
   const change = trend === 'Up' || trend === 'Down' ? (percent > 999 ? '>999%' : percent.toFixed(0) + '%') : '';
   const waiting = !connected || !latest || latest.source !== feed.source || latest.windowEnd <= feed.timestamp;
+  const interrupted = feed && !connected && feed.state !== 'connecting';
+  const unknown = interrupted || (feed?.incomplete && (!latest || currentWindowStart < feed.timestamp));
   const microcopy = simulated ? 'Simulated activity · ' + preset.assetName
-    : waiting ? (events.length ? 'Reconnecting · Last recorded activity' : 'Connecting to the trade feed…')
+    : feed?.state === 'recovering' ? 'Checking for missed trades…'
+    : interrupted || (waiting && events.length && !feed?.incomplete) ? 'Reconnecting · Last recorded activity'
+    : feed?.incomplete ? 'Trade gap · Session totals incomplete'
+    : connected && !latest ? 'Connected · Waiting for a trade'
+    : waiting ? 'Connecting to the trade feed…'
+    : latest?.hasTrades === false ? 'Connected · Waiting for the next trade'
     : 'Live ' + preset.assetName + ' trades · Buy flow over the last minute';
 
-  // The centre block is the record, surrounded by the eight most recent other buys.
-  const skyline = largestBuyTower ? [largestBuyTower] : [];
+  // The centre block is the record, surrounded by the eight most recent other tower blocks.
+  const skyline = largestTower ? [largestTower] : [];
   for (let i = towers.length - 1; i >= 0 && skyline.length < 9; i--) {
-    if (towers[i] !== largestBuyTower) skyline.push(towers[i]);
+    if (towers[i] !== largestTower) skyline.push(towers[i]);
   }
 
   return {
@@ -139,22 +149,24 @@ export function deriveCryptoCityMetrics({
     skyline: skyline.map(t => t.usdNotional),
     skylineIds: skyline.map(t => t.sequence),
     total: formatUsdCompact(cityValue),
-    largest: formatUsdCompact(largestBuyTower?.usdNotional ?? 0),
-    amount: formatCryptoBaseAmount(largestBuyTower?.baseVolume ?? 0, preset.assetTicker),
-    flow: formatUsdCompact(currentFlow),
-    buckets,
+    largest: formatUsdCompact(largestTower?.usdNotional ?? 0),
+    amount: formatCryptoBaseAmount(largestTower?.baseVolume ?? 0, preset.assetTicker),
+    flow: unknown || !latest ? '—' : formatUsdCompact(currentFlow),
+    buckets: unknown ? Array(20).fill(0) : buckets,
     trend, change
   };
 }
 
 export function deriveBtcCityMetrics({
   towers,
+  sessionTotal,
   events,
   preset,
   feed,
   nowMs = Date.now()
 }: {
   towers: Array<{ usdNotional: number; btcVolume: number; sequence?: number }>;
+  sessionTotal?: number;
   events: BlockEvent[];
   preset: CryptoCityPreset;
   feed?: FeedStatusEvent | null;
@@ -167,17 +179,18 @@ export function deriveBtcCityMetrics({
       baseVolume: tower.btcVolume
     })),
     events,
+    sessionTotal,
     preset,
     feed,
     nowMs
   });
 }
 
-export function deriveMarketCityMetrics(snapshot: TopCoinsSnapshot | null): UiMetricPanel {
+export function deriveMarketCityMetrics(snapshot: TopCoinsSnapshot | null, nowMs = Date.now()): UiMetricPanel {
   const title = 'Market City Data';
   if (!snapshot?.items.length) {
-    return { kind: 'market', title, market: null, skyline: [], skylineIds: [],
-      microcopy: 'Waiting for the latest market snapshot.' };
+    return { kind: 'market', title, unavailable: !!snapshot, market: null, skyline: [], skylineIds: [],
+      microcopy: snapshot ? 'Market data unavailable · Retrying' : 'Waiting for the latest market snapshot.' };
   }
 
   let topGainer = snapshot.items[0]!;
@@ -198,11 +211,14 @@ export function deriveMarketCityMetrics(snapshot: TopCoinsSnapshot | null): UiMe
 
   const leaders = snapshot.items.filter(item => item.rankByQuoteVolume <= 9)
     .sort((a, b) => a.rankByQuoteVolume - b.rankByQuoteVolume);
+  const saved = snapshot.debug?.lastFetchOk === false;
+  const delayed = nowMs - snapshot.asOf >= MARKET_DELAY_MS;
+  const label = saved ? (delayed ? 'Saved · Delayed' : 'Saved snapshot') : delayed ? 'Delayed snapshot' : 'Market snapshot';
   const asOf = snapshot.asOfIso?.slice(0, 16).replace('T', ' ');
   return {
     kind: 'market',
     title,
-    microcopy: asOf ? `Market snapshot · ${asOf} UTC` : 'Market snapshot',
+    microcopy: asOf ? `${label} · ${asOf} UTC` : 'Market snapshot',
     skyline: leaders.map(item => item.quoteVolume),
     skylineIds: leaders.map(item => item.symbol),
     market: {

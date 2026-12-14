@@ -1,3 +1,5 @@
+export const MARKET_DELAY_MS = 120_000;
+
 export type TopCoinItem = {
   symbol: string;
   base: string;

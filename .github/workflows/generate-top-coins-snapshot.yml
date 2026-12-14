@@ -1,14 +1,13 @@
 name: Generate Top Coins Snapshot
+run-name: Market worker · ${{ github.event.action || github.event_name }} · ${{ github.event.client_payload.from_run_id || github.run_id }}
 
 on:
   workflow_dispatch:
   repository_dispatch:
-    types:
-      - top-coins-loop
+    types: [top-coins-loop, top-coins-recovery]
 
 permissions:
   contents: write
-  actions: read
 
 concurrency:
   group: top-coins-snapshot
@@ -16,114 +15,49 @@ concurrency:
 
 jobs:
   generate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 9
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        timeout-minutes: 1
         with:
-          ref: ${{ github.ref_name }}
-          fetch-depth: 0
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+          ref: main
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        timeout-minutes: 1
         with:
           node-version: 20
 
-      - name: Configure Git
+      - name: Publish five minute snapshots
+        timeout-minutes: 6
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Generate minute snapshots (5 ticks, race-safe push)
-        env:
-          BINANCE_DATA_BASE: https://data-api.binance.vision
-        run: |
-          set -euo pipefail
-          BRANCH="${GITHUB_REF_NAME}"
-          TICKS=5
-          ATTEMPTS=4
-
-          for tick in $(seq 1 "$TICKS"); do
-            echo "[top-coins] tick ${tick}/${TICKS} @ $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            tick_ok=0
-
-            for attempt in $(seq 1 "$ATTEMPTS"); do
-              echo "[top-coins] tick ${tick}: attempt ${attempt}/${ATTEMPTS}"
-              git fetch origin "${BRANCH}"
-              git reset --hard "origin/${BRANCH}"
-
-              node scripts/generate-top-coins-snapshot.mjs
-
-              if git diff --quiet -- public/data; then
-                echo "[top-coins] tick ${tick}: no changes"
-                tick_ok=1
-                break
-              fi
-
-              git add public/data
-              if ! git commit -m "chore(data): update top coins snapshot"; then
-                echo "[top-coins] tick ${tick}: nothing to commit"
-                tick_ok=1
-                break
-              fi
-
-              if git push origin "HEAD:${BRANCH}"; then
-                echo "[top-coins] tick ${tick}: push ok"
-                tick_ok=1
-                break
-              fi
-
-              echo "[top-coins] tick ${tick}: push race, retrying..."
-              sleep $((attempt * 2))
-            done
-
-            if [ "${tick_ok}" -ne 1 ]; then
-              echo "[top-coins] tick ${tick}: failed after ${ATTEMPTS} attempts"
-              exit 1
-            fi
-
-            if [ "${tick}" -lt "${TICKS}" ]; then
-              now_epoch="$(date +%s)"
-              sleep_for=$((60 - (now_epoch % 60)))
-              if [ "${sleep_for}" -le 0 ]; then
-                sleep_for=60
-              fi
-              echo "[top-coins] sleeping ${sleep_for}s to next minute boundary"
-              sleep "${sleep_for}"
-            fi
+          for tick in 1 2 3 4 5; do
+            echo "Tick ${tick}/5"
+            bash scripts/publish-market-tick.sh
+            if [[ "$tick" -lt 5 ]]; then sleep $((60 - $(date +%s) % 60)); fi
           done
 
-      - name: Queue next loop run
-        if: ${{ always() && !cancelled() }}
+      # Arm the handoff check independently, even after a failed tick.
+      - name: Request successor check
+        if: always() && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MAX_QUEUED_AGE_SECONDS: "900"
         run: |
-          set -euo pipefail
-
-          queued_count="$(
-            curl -fsS \
-              -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/generate-top-coins-snapshot.yml/runs?status=queued&branch=${GITHUB_REF_NAME}&per_page=50" \
-            | node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>{try{const j=JSON.parse(s);const now=Date.now();const maxAgeMs=Number(process.env.MAX_QUEUED_AGE_SECONDS||'900')*1000;const runs=(j.workflow_runs||[]).filter(r=>{const queuedAt=Date.parse(r.created_at||r.updated_at||'');return !Number.isFinite(queuedAt)||now-queuedAt<maxAgeMs;});console.log(runs.length);}catch{console.log('0');}})"
-          )"
-
-          if [ "${queued_count}" -gt 0 ]; then
-            echo "[top-coins] queued runs already present (${queued_count}); skip self-dispatch"
-            exit 0
-          fi
-
-          payload="$(cat <<JSON
-          {"event_type":"top-coins-loop","client_payload":{"from_run_id":"${GITHUB_RUN_ID}","from_event":"${GITHUB_EVENT_NAME}"}}
-          JSON
-          )"
-
-          curl -fsS -X POST \
-            -H "Accept: application/vnd.github+json" \
+          curl --fail-with-body --silent --show-error --retry 2 --max-time 8 \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches" \
-            -d "${payload}" >/dev/null
+            -d "{\"event_type\":\"top-coins-check\",\"client_payload\":{\"from_run_id\":\"${GITHUB_RUN_ID}\"}}"
 
-          echo "[top-coins] queued next loop run"
+      - name: Queue next worker regardless of unrelated queue records
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 2 --max-time 8 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches" \
+            -d "{\"event_type\":\"top-coins-loop\",\"client_payload\":{\"from_run_id\":\"${GITHUB_RUN_ID}\"}}"

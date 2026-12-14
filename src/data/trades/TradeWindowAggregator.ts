@@ -54,7 +54,7 @@ export class TradeWindowAggregator {
   private nextEmitWindowStart = 0;
   private sequence = 0;
   private lastClosePrice = 0;
-  private maxSeenTradeTimestampMs = Number.NEGATIVE_INFINITY;
+  private confirmedThroughMs = Number.NEGATIVE_INFINITY;
   private latestSeenWindowStart = Number.NEGATIVE_INFINITY;
   private hasFirstTrade = false;
 
@@ -73,15 +73,19 @@ export class TradeWindowAggregator {
     }
 
     this.running = true;
+    this.sequence = 0;
+    this.breakContinuity();
+    this.scheduleNextTick();
+  }
+
+  breakContinuity() {
     this.buckets.clear();
     this.intensityNormalizer.reset();
     this.nextEmitWindowStart = 0;
-    this.sequence = 0;
     this.lastClosePrice = 0;
-    this.maxSeenTradeTimestampMs = Number.NEGATIVE_INFINITY;
+    this.confirmedThroughMs = Number.NEGATIVE_INFINITY;
     this.latestSeenWindowStart = Number.NEGATIVE_INFINITY;
     this.hasFirstTrade = false;
-    this.scheduleNextTick();
   }
 
   stop() {
@@ -110,9 +114,7 @@ export class TradeWindowAggregator {
       this.nextEmitWindowStart = windowStart;
       this.hasFirstTrade = true;
     }
-    if (windowStart < this.nextEmitWindowStart - this.windowMs * 2) {
-      return;
-    }
+    if (windowStart < this.nextEmitWindowStart) return false;
 
     const priorLatestWindowStart = this.latestSeenWindowStart;
     const isBufferedLateTrade =
@@ -146,19 +148,21 @@ export class TradeWindowAggregator {
       bucket.lateTradesBufferedCount += 1;
     }
 
-    bucket.tradeCount += 1;
+    const count = trade.rawTradeIdEnd != null && trade.rawTradeIdStart != null
+      ? trade.rawTradeIdEnd - trade.rawTradeIdStart + 1 : 1;
+    bucket.tradeCount += count;
     bucket.totalVolume += trade.quantity;
     bucket.totalNotional += trade.price * trade.quantity;
 
     if (trade.aggressorSide === 'buy') {
       bucket.buyVolume += trade.quantity;
-      bucket.buyTradeCount += 1;
+      bucket.buyTradeCount += count;
       bucket.buyNotionalQuote += trade.price * trade.quantity;
     } else {
       bucket.sellVolume += trade.quantity;
     }
 
-    if (trade.timestamp <= bucket.firstTradeTs) {
+    if (trade.timestamp < bucket.firstTradeTs) {
       bucket.firstTradeTs = trade.timestamp;
       bucket.openPrice = trade.price;
     }
@@ -168,13 +172,17 @@ export class TradeWindowAggregator {
     }
 
     const delta = trade.price - bucket.meanPrice;
-    bucket.meanPrice += delta / bucket.tradeCount;
+    bucket.meanPrice += count * delta / bucket.tradeCount;
     const delta2 = trade.price - bucket.meanPrice;
-    bucket.m2Price += delta * delta2;
+    bucket.m2Price += count * delta * delta2;
 
-    this.maxSeenTradeTimestampMs = Math.max(this.maxSeenTradeTimestampMs, trade.timestamp);
+    this.confirmedThroughMs = Math.max(this.confirmedThroughMs, trade.timestamp);
     this.latestSeenWindowStart = Math.max(this.latestSeenWindowStart, windowStart);
-    this.flushCompletedWindows();
+    return true;
+  }
+
+  confirmThrough(timestamp: number) {
+    if (this.hasFirstTrade) this.confirmedThroughMs = Math.max(this.confirmedThroughMs, timestamp);
   }
 
   recordDedupDrop(trade: Pick<NormalizedTrade, 'timestamp'>) {
@@ -201,12 +209,21 @@ export class TradeWindowAggregator {
   }
 
   private flushCompletedWindows() {
-    if (!this.hasFirstTrade || !Number.isFinite(this.maxSeenTradeTimestampMs)) {
+    if (!this.hasFirstTrade || !Number.isFinite(this.confirmedThroughMs)) {
       return;
     }
 
-    const watermarkTs = this.maxSeenTradeTimestampMs - this.graceMs;
-    while (this.nextEmitWindowStart + this.windowMs <= watermarkTs) {
+    const watermarkTs = this.confirmedThroughMs - this.graceMs;
+    const oldestNeeded = Math.floor((watermarkTs - 120_000) / this.windowMs) * this.windowMs;
+    // A resumed tab may span hours. Keep every populated slot and only
+    // materialize the trailing two minutes of long, confirmed empty ranges.
+    let budget = 24;
+    while (budget-- > 0 && this.nextEmitWindowStart + this.windowMs <= watermarkTs) {
+      if (this.nextEmitWindowStart < oldestNeeded && !this.buckets.has(this.nextEmitWindowStart)) {
+        let next = oldestNeeded;
+        for (const key of this.buckets.keys()) next = Math.min(next, key);
+        this.nextEmitWindowStart = next;
+      }
       const windowStart = this.nextEmitWindowStart;
       const windowEnd = windowStart + this.windowMs;
       const bucket = this.buckets.get(windowStart);
@@ -215,13 +232,6 @@ export class TradeWindowAggregator {
       const event = this.buildEvent(windowStart, windowEnd, bucket);
       this.onBlockEvent(event);
       this.nextEmitWindowStart = windowEnd;
-    }
-
-    const minActiveWindow = this.nextEmitWindowStart - this.windowMs * 3;
-    for (const key of this.buckets.keys()) {
-      if (key < minActiveWindow) {
-        this.buckets.delete(key);
-      }
     }
   }
 
