@@ -34,9 +34,14 @@ async function checkHandoff({ read, dispatch, predecessor, pause = sleep, now = 
   const after = assess(second, now(), predecessor);
   const advanced = !after.stale && Date.parse(second.asOf) > (Date.parse(first.asOf) || 0);
   console.log('Snapshot age ms', after.age, 'advanced', advanced, 'worker', after.worker ?? 'none');
-  if (after.worker || advanced) return;
-  await dispatch();
-  console.log('Requested one recovery');
+  if (!after.worker && !advanced) {
+    await dispatch();
+    console.log('Requested one recovery');
+  }
+  if (before.stale && after.stale) {
+    const action = after.worker ? `Worker ${after.worker} already starting` : 'Recovery requested';
+    throw new Error(`Market snapshot still stale after recheck (age ms ${after.age}). ${action}.`);
+  }
 }
 
 async function runWatchdog({ github, context }) {

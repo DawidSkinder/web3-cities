@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildSnapshot, publishFiles } from '../scripts/generate-top-coins-snapshot.mjs';
+import { buildSnapshot, publishFiles, refreshMarket } from '../scripts/generate-top-coins-snapshot.mjs';
 import { fakeBrowser } from './fake-browser.mjs';
 import { loadTypescript } from './load-typescript.mjs';
 
@@ -168,4 +168,41 @@ test('a slower poll preserves newer data saved by another tab during the request
   assert.equal(m.events.at(-1).asOf, now - 1000);
   assert.equal(m.saved().asOf, at(-1000).asOf);
   m.engine.stop();
+});
+
+test('quiet pairs refresh in batches, rerank and check promoted rows without advancing the source clock', async () => {
+  const extra = ['USDS', 'RLUSD'].map(baseAsset => ({ ...symbols[0], baseAsset, symbol: baseAsset + 'USDT' }));
+  const rows = [...tickers, ...extra.map(({ symbol }) => ({ ...tickers[0], symbol, quoteVolume: '9000' }))];
+  for (const i of [1, 2, 150]) rows[i] = { ...rows[i], closeTime: now - 900000 };
+  const requests = [];
+  const snapshot = await refreshMarket(rows, { symbols: [...symbols, ...extra] }, new Set(), async path => {
+    const url = new URL(path, 'https://example.com');
+    assert.equal(url.searchParams.get('windowSize'), '1d');
+    const names = JSON.parse(url.searchParams.get('symbols'));
+    requests.push(names);
+    return names.map(symbol => ({ ...tickers[0], symbol, closeTime: now, quoteVolume: symbol === 'USDSUSDT' ? '11000' : '5' }));
+  }, () => now);
+  assert.deepEqual(requests, [['SYRUPUSDT', '币安人生USDT'], ['USDSUSDT']]);
+  assert.equal(snapshot.asOf, fixture.asOf);
+  assert.equal((await validateSnapshot(snapshot)).coins[0].base, 'USDS');
+  assert.equal(snapshot.coins.length, 150);
+});
+
+test('refresh cannot mask an old batch, partial or malformed replacement, or a request that took too long', async () => {
+  const repair = (rows, fn, clock = () => now) => refreshMarket(rows, { symbols }, new Set(), fn, clock);
+  const quiet = tickers.map((row, i) => i < 2 ? { ...row, closeTime: now - 700000 } : row);
+  const unexpected = () => assert.fail('Unexpected fetch');
+  assert.equal((await repair(tickers, unexpected)).hash, fixture.hash);
+  await assert.rejects(repair(quiet, unexpected, () => now + 130000), /Stale Binance batch/);
+  await assert.rejects(repair(tickers.map((r, i) => i < 21 ? { ...r, closeTime: now - 700000 } : r), unexpected), /Too many/);
+  for (const response of [[], [tickers[0]], [tickers[0], tickers[0]], [tickers[0], tickers[3]],
+    [tickers[0], quiet[1]], [tickers[0], { ...tickers[1], quoteVolume: 'bad' }],
+    [tickers[0], { ...tickers[1], closeTime: now + 70000 }]]) {
+    await assert.rejects(repair(quiet, async () => response), /ticker/);
+  }
+  let elapsed = 0;
+  await assert.rejects(repair(quiet, async () => {
+    elapsed = 130000;
+    return tickers.slice(0, 2).map(row => ({ ...row, closeTime: now + elapsed }));
+  }, () => now + elapsed), /Stale Binance batch/);
 });
