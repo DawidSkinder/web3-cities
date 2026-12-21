@@ -37,7 +37,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           for tick in 1 2 3 4 5; do
             echo "Tick ${tick}/5"
-            bash scripts/publish-market-tick.sh
+            if ! bash scripts/publish-market-tick.sh; then
+              echo "::warning::Snapshot tick ${tick} failed after retries"
+              if [[ "$tick" -eq 5 ]]; then exit 1; fi
+            fi
             if [[ "$tick" -lt 5 ]]; then sleep $((60 - $(date +%s) % 60)); fi
           done
 
